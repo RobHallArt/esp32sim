@@ -1086,8 +1086,11 @@ impl<S: Soc> Machine<S> {
     #[inline]
     pub fn idle_chunk(&self) -> u64 {
         // asked last: a host that keeps the chunk must not pay for the limit in every idle round
-        if self.probes.0 != 0 || self.rt.enabled || self.web.is_some() { return S::IDLE_CHUNK; }
-        self.bus.idle_skip_limit().max(S::IDLE_CHUNK)
+        if self.probes.0 != 0 || self.rt.enabled { return S::IDLE_CHUNK; }
+        let limit = self.bus.idle_skip_limit();
+        // A page is pushed to between rounds: stop at the round its next push is due in.
+        let limit = if self.web.is_some() { limit.min(self.ws.push_interval.saturating_sub(self.bus.cycles().wrapping_sub(self.ws.last_push_cycles))) } else { limit };
+        limit.max(S::IDLE_CHUNK)
     }
 
     /// Positive idle advance bounded by device work, enabled cores' wakeups and host actions.
