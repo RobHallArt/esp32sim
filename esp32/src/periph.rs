@@ -236,6 +236,8 @@ pub struct ClassicGpio {
     signal_out: [bool; 256],
     signal_oe: [bool; 256],
     rtc_pads: u64,
+    /// The pulls set in RTC_IO, (up, down).
+    rtc_pulls: (u64, u64),
     // Derived on pad/configuration changes, never by the IRQ polling path.
     level_pins: u64,
     level_status: u64,
@@ -262,6 +264,7 @@ impl ClassicGpio {
             signal_out: [false; 256],
             signal_oe: [false; 256],
             rtc_pads: 0,
+            rtc_pulls: (0, 0),
             level_pins: 0,
             level_status: 0,
             irq_routes: [0; 4],
@@ -433,17 +436,23 @@ impl ClassicGpio {
         for pin in 0..40 { if old.external & (1 << pin) != 0 { self.set_input(pin, old.gpio.input & (1 << pin) != 0); } }
     }
     /// The level an IO_MUX pull holds an undriven pad at, a pull-up winning over a pull-down
-    /// (FUN_PU bit 8, FUN_PD bit 7). `None` without a pull, on an RTC pad (whose pulls are
-    /// RTC_IO's, not modelled) and on GPIO 34 and up (no pulls).
+    /// (FUN_PU bit 8, FUN_PD bit 7), or RTC_IO's. `None` without a pull, on a pad switched to its RTC
+    /// function and on GPIO 34 and up (no pulls).
     fn pull_level(&self, pin: usize) -> Option<bool> {
         if pin >= 34 || self.rtc_pads & (1 << pin) != 0 { return None; }
         let cfg = self.mux(pin);
-        if cfg & (1 << 8) != 0 { Some(true) } else if cfg & (1 << 7) != 0 { Some(false) } else { None }
+        if cfg & (1 << 8) != 0 || self.rtc_pulls.0 >> pin & 1 != 0 { Some(true) }
+        else if cfg & (1 << 7) != 0 || self.rtc_pulls.1 >> pin & 1 != 0 { Some(false) } else { None }
     }
     /// The pad's IO_MUX pull goes to the GPIO model as a pull, as on the S3, C3 and C6, not as an
     /// external drive: an undriven pad sits at its pull's level and floats high without one
     /// (the reset's pull-down on GPIO 2, 4 and 12, then `pinMode(INPUT)`), and the guest's own
     /// output still reaches GPIO_IN edges, edge interrupts and PCNT. A board's drive wins.
+    fn set_rtc(&mut self, pads: u64, pulls: (u64, u64)) {
+        let changed = (self.rtc_pulls.0 ^ pulls.0) | (self.rtc_pulls.1 ^ pulls.1);
+        (self.rtc_pads, self.rtc_pulls) = (pads, pulls);
+        for pin in (0..34).filter(|pin| changed >> pin & 1 != 0) { self.sync_pull(pin); }
+    }
     fn sync_pull(&mut self, pin: usize) {
         let pull = self.pull_level(pin);
         self.gpio.set_pulls(pin as u8, pull == Some(true), pull == Some(false));
@@ -1043,7 +1052,7 @@ impl Peripherals {
     /// values, including touch-timer and DAC power state, across a guest reboot.
     pub(crate) fn restore_rtc_analog(&mut self, adc: ClassicAdc) {
         self.adc = adc;
-        self.gpio.rtc_pads = self.adc.rtc_pad_mask();
+        self.gpio.set_rtc(self.adc.rtc_pad_mask(), self.adc.rtc_pulls());
         self.gpio.refresh_level_status();
     }
     pub fn read32(&mut self, addr: u32) -> u32 {
@@ -1069,7 +1078,7 @@ impl Peripherals {
             0x3ff4_8400..=0x3ff4_84ff => {
                 let old = self.gpio.driven_levels();
                 mmio::write32(self, addr, v);
-                self.gpio.rtc_pads = self.adc.rtc_pad_mask();
+                self.gpio.set_rtc(self.adc.rtc_pad_mask(), self.adc.rtc_pulls());
                 self.gpio.refresh_level_status();
                 self.gpio.note_driven(old);
                 return;

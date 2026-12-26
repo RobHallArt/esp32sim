@@ -110,6 +110,17 @@ impl ClassicAdc {
         })
     }
 
+    /// Pads whose pull is on in RTC_IO, as (up, down). ESP-IDF sets the pulls of every pad with an
+    /// RTC function here, used as a GPIO or not (`gpio_pullup_en` and `gpio_pulldown_en`,
+    /// SOC_GPIO_SUPPORT_RTC_INDEPENDENT unset). IDF v5.5.4 rtc_io_reg.h: RUE bit 27 and RDE bit 28
+    /// of PDAC1/2, X32N and TOUCH_PAD0-7; X32P (GPIO32) bits 22 and 23. GPIO34-39 have none.
+    pub(crate) fn rtc_pulls(&self) -> (u64, u64) {
+        PADS.iter().filter(|&&(pin, ..)| pin < 34).fold((0, 0), |(up, down), &(pin, off, _)| {
+            let v = self.rtc_io.read(off) >> if pin == 32 { 22 } else { 27 };
+            (up | u64::from(v & 1) << pin, down | u64::from(v >> 1 & 1) << pin)
+        })
+    }
+
     pub fn dac_outputs(&self) -> Vec<(u8, u32)> {
         (0..2)
             .filter_map(|channel| {

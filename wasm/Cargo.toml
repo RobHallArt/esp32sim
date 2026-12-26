@@ -35,4 +35,6 @@ psram-tests = []
 jit-tests = ["psram-tests", "xtensa-lx7/wasm-jit-tests"]
 jit-profile = ["xtensa-lx7/wasm-jit-profile"]
 cpu-profile = ["xtensa-lx7/wasm-cpu-profile", "esp-soc/wasm-cpu-profile"]
+# A board whose parts are the page's own (host_board.rs). Adds imports that the page must provide.
+host-board = []
 cache-inline = ["xtensa-lx7/wasm-cache-inline", "esp32s3/cache-inline"]

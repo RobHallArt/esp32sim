@@ -20,6 +20,10 @@ pub use ble::*;
 pub use ethernet::*;
 pub use nat::*;
 mod s3;
+#[cfg(all(target_arch = "wasm32", feature = "host-board"))]
+mod host_board;
+#[cfg(all(target_arch = "wasm32", feature = "host-board"))]
+pub use host_board::*;
 #[cfg(target_arch = "wasm32")]
 mod browser_jit;
 use machine::MachineKind;
@@ -63,6 +67,8 @@ pub struct Emu {
     rom_loaded: bool,
     #[cfg(target_arch = "wasm32")]
     jit: BrowserJit,
+    #[cfg(all(target_arch = "wasm32", feature = "host-board"))]
+    host_mail: Option<host_board::HostMail>,
 }
 
 /// Match the browser form's 32 MiB per-memory limit before any allocation.
@@ -157,9 +163,18 @@ fn esp32_with_parts(specs: &str) -> Result<esp_soc::Board, String> {
 fn new_emu(board: &str, mut custom: Option<esp_soc::Board>, flash_mb: u32, psram_mb: u32) -> Option<Emu> {
     std::panic::set_hook(Box::new(|info| log(&format!("[emu] panic: {}", info))));
     let mut board = board.to_string();
-    if let Some(specs) = board.strip_prefix("esp32,") {
+    if let Some(specs) = board.strip_prefix("esp32,").filter(|specs| *specs != "host") {
         match esp32_with_parts(specs) { Ok(b) => custom = Some(b), Err(reason) => { log(&format!("[emu] {reason}")); return None } }
         board.truncate("esp32".len());
+    }
+    #[cfg(all(target_arch = "wasm32", feature = "host-board"))]
+    let mut host_mail = None;
+    #[cfg(all(target_arch = "wasm32", feature = "host-board"))]
+    if let Some(chip) = board.strip_suffix(",host") {
+        let host = HostBoard::new();
+        host_mail = Some(host_board::HostMail::of(&host));
+        custom = Some(Box::new(host));
+        board = if chip == "esp32s3" { "none" } else { chip }.to_string();
     }
     let board = board;
     let Some(flash_bytes) = mib_bytes(flash_mb.max(1)) else { log("[emu] flash size exceeds the supported memory range"); return None };
@@ -220,6 +235,7 @@ fn new_emu(board: &str, mut custom: Option<esp_soc::Board>, flash_mb: u32, psram
         MachineKind::Esp32(Box::new(m))
     } else if board == "esp32c3" || board == "c3" {
         let mut m = esp32c3::machine([0x3c, 0x84, 0x27, 0xb6, 0xa7, 0x1c], flash_bytes);
+        if let Some(b) = custom.take() { m.bus.board = b; m.bus.attach_board_devices(); }
         m.bus.set_flash_size(flash_bytes);
         m.console.mask = 2;                                  // the ROM mirrors its console to UART0 and USB-Serial/JTAG
         prepare(&mut m);
@@ -299,6 +315,8 @@ fn new_emu(board: &str, mut custom: Option<esp_soc::Board>, flash_mb: u32, psram
         booted: false, rom_loaded: false,
         #[cfg(target_arch = "wasm32")]
         jit: BrowserJit::default(),
+        #[cfg(all(target_arch = "wasm32", feature = "host-board"))]
+        host_mail,
     })
 }
 

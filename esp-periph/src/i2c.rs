@@ -18,6 +18,10 @@ pub trait I2cDevice {
     }
     /// Optional physical (SDA, SCL) attachment. None keeps controller-only addressing.
     fn pins(&self) -> Option<(u8, u8)> { None }
+    /// Ask for `route` before each address phase.
+    fn wants_route(&self) -> bool { false }
+    /// The (SDA, SCL) pins the controller is routed to, for a device that wants them.
+    fn route(&mut self, _pins: Option<(u8, u8)>) {}
     /// Address phase: the master addressed this device for a read (`read`) or a write. Return ACK.
     fn start(&mut self, _read: bool) -> bool { true }
     /// One data byte from the master. Return ACK.
@@ -94,7 +98,7 @@ impl I2c<$n> {
             None => self.devices.push((addr, dev)),
         }
     }
-    pub fn has_pinned_devices(&self) -> bool { self.devices.iter().any(|(_, d)| d.pins().is_some()) }
+    pub fn has_pinned_devices(&self) -> bool { self.devices.iter().any(|(_, d)| d.pins().is_some() || d.wants_route()) }
     /// Current controller route, supplied by the SoC before starting a command list.
     pub fn set_pins(&mut self, pins: Option<(u8, u8)>) {
         if self.pins != pins { self.cur.clear(); }
@@ -301,6 +305,7 @@ impl I2c<$n> {
                         let addr = b >> 1; let rd = b & 1 != 0;
                         self.cur.clear();
                         for (k, (configured, device)) in self.devices.iter_mut().enumerate() {
+                            if device.wants_route() { device.route(self.pins); }
                             if (device.pins().is_none() || device.pins() == self.pins) && device.start_address(*configured, addr, rd) {
                                 self.cur.push(k);
                                 if $n == 8 { hold = hold.max(device.stretch_before_ack_ns()); }

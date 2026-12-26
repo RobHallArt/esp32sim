@@ -328,3 +328,25 @@ fn the_shared_router_sees_a_pad_left_at_function_0_as_gpio_before_any_io_mux_wri
     assert_eq!(g.routes().software_output(23), Some(true));
     assert_eq!(g.routes().software_output(15), None); // MTDO at function 0, io_mux_reg.h
 }
+
+/// `INPUT_PULLDOWN` and `INPUT_PULLUP` on a pad with an RTC function set its pull in RTC_IO:
+/// GPIO4 by TOUCH_PAD0 (0x94) RUE bit 27 and RDE bit 28, GPIO32 by X32P (0x8c) bits 22 and 23.
+#[test]
+fn rtc_io_pulls_hold_a_pad_used_as_a_gpio() {
+    let gpio = (2 << 12) | (1 << 9);
+    for (pin, reg, up, down) in [(4, 0x3ff4_8494, 27, 28), (32, 0x3ff4_848c, 22, 23)] {
+        let mut p = Peripherals::new([0; 6]);
+        mux(&mut p, pin, gpio);
+        for (value, high) in [(1 << down, false), (1 << up, true), (1 << down, false), (0, false)] {
+            p.write32(reg, value);
+            if value == 0 { p.gpio.set_input(pin as u8, false); p.gpio.release_input(pin as u8); }
+            let high = high || value == 0;                                      // floats high
+            assert_eq!(p.gpio.gpio.input & (1 << pin) != 0, high, "GPIO{pin}, RTC_IO {value:#x}");
+            if value != 0 {
+                p.gpio.set_input(pin as u8, !high);
+                p.gpio.release_input(pin as u8);
+                assert_eq!(p.gpio.gpio.input & (1 << pin) != 0, high, "GPIO{pin}: released");
+            }
+        }
+    }
+}
