@@ -78,15 +78,19 @@ impl I2s {
             rx.selected_source = 0;
         }
     }
+    /// A full-duplex slave RX (IDF i2s_std.c: the later channel of a duplex pair) runs on the TX
+    /// clock shared through SIG_LOOPBACK (i2s_ll_share_bck_ws): TX_CONF bit 30 on v2, and bit 27
+    /// on the S3, C3 and C6 (IDF v5.5.4 register/soc/i2s_reg.h). Its pins carry TX's BCK and WS.
+    pub fn rx_shares_tx_clock(&self) -> bool {
+        self.rx_conf & (1 << 3) != 0 && self.tx_conf & (1 << if self.v2 { 30 } else { 27 }) != 0
+    }
     /// Standard I2S frame rate, or S3 PDM-to-PCM output rate. No external slave clock.
     pub fn rx_rate(&self) -> Option<u32> {
         let conf1 = self.ram.read(0x28);
+        if self.rx_conf & (1 << 3) != 0 {
+            return if self.rx_shares_tx_clock() { self.derive_rate() } else { None };
+        }
         if self.v2 {
-            // A full-duplex slave RX (IDF i2s_std.c: the later channel of a duplex pair) runs on
-            // the TX clock shared through SIG_LOOPBACK (TX_CONF bit 30, i2s_ll_share_bck_ws).
-            if self.rx_conf & (1 << 3) != 0 {
-                return if self.tx_conf & (1 << 30) != 0 { self.derive_rate() } else { None };
-            }
             return self.v2_rate(self.v2_rx_clock, self.rx_conf, conf1);
         }
         let frame_bits = if self.rx_conf & (1 << 20) != 0 {
@@ -141,14 +145,14 @@ impl I2s {
     }
 
     pub fn rx_data(&mut self, cycles: u64, pdm2pcm: bool, mut next_frame: impl FnMut(u64) -> [i16; 2]) -> Vec<u8> {
-        // v2 (P4/S31 i2s_reg.h): BITS_MOD 18:14, MONO bit 6; slave mode only as a duplex
-        // slave on the shared TX clock (see `rx_rate`); no PDM-to-PCM path is modelled.
+        // v2 (P4/S31 i2s_reg.h): BITS_MOD 18:14, MONO bit 6; no PDM-to-PCM path is modelled.
+        // Slave mode only as a duplex slave on the shared TX clock (see `rx_rate`).
         let bits = ((self.ram.read(0x28) >> if self.v2 { 14 } else { 13 }) & 31) + 1;
         let mono = 1 << if self.v2 { 6 } else { 5 };
         let tdm = self.ram.read(0x50);
         let mask = tdm & 0xffff;
         let pdm = self.rx_conf & (1 << 20) != 0;
-        let refused = if self.v2 { (1 << 7) | (3 << 10) | (1 << 18) } else { (1 << 3) | (1 << 7) | (3 << 10) | (1 << 18) };
+        let refused = (1 << 7) | (3 << 10) | (1 << 18);
         let supported = self.rx_running()
             && [16, 24, 32].contains(&bits)
             && mask != 0

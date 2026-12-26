@@ -117,7 +117,8 @@ impl ClassicI2s {
         let clock = self.ram.read(0xac);
         let sample = self.ram.read(0xb0);
         let bits = (sample >> 18) & 63;
-        let bck = (sample >> 6) & 63;
+        let duplex = self.duplex();
+        let bck = if duplex { sample & 63 } else { (sample >> 6) & 63 };
         let (a, b) = ((clock >> 14) & 63, (clock >> 8) & 63);
         let div = if b == 0 || a < b { 0 } else { b | ((a % b) << 9) | ((a / b - 1) << 18) };
         let supported = clock & (1 << 21) == 0 && bck != 0 && [16, 24, 32].contains(&bits);
@@ -136,11 +137,16 @@ impl ClassicI2s {
         // Classic keeps a 24-bit sample in a 32-bit word (i2s_ll.h:676-680 sets RX_FIFO_MOD 2;
         // esp_driver_i2s/i2s_common.c:447-448 allocates 4 bytes), so 24-bit RX sets RX_24_FILL_EN.
         let fill24 = if bits == 24 { 1 << 16 } else { 0 };
-        Device::write(&mut self.inner, 0x20, ((conf >> 1) & 1) | ((conf >> 2) & 2) | ((conf >> 3) & 4) | ((conf & (1 << 7)) >> 4) | fill24);
+        Device::write(&mut self.inner, 0x20, ((conf >> 1) & 1) | ((conf >> 2) & 2) | (if duplex && conf & (1 << 4) == 0 { 0 } else { (conf >> 3) & 4 }) | (if duplex { 0 } else { (conf & (1 << 7)) >> 4 }) | fill24);
     }
+    /// A slave receiver on a master transmitter's BCK and WS: IDF v5.5.4 i2s_reg.h CONF
+    /// SIG_LOOPBACK 18, RX_SLAVE_MOD 7, TX_SLAVE_MOD 6. IDF's i2s_std.c makes the receiver of a
+    /// full-duplex pair one, and its pins then carry the transmitter's clocks.
+    fn duplex(&self) -> bool { self.ram.read(8) & (1 << 18 | 3 << 6) == 1 << 18 | 1 << 7 }
     #[inline]
     pub(crate) fn data(&mut self, cycles: u64, now: u64, port: usize, gpio: &ClassicGpio, sources: Option<&mut PcmSources>) -> Vec<u8> {
-        let (data, clock) = [(155, [27, 28]), (181, [164, 165])][port];
+        let (data, mut clock) = [(155, [27, 28]), (181, [164, 165])][port];
+        if self.duplex() { clock = [[23, 25], [24, 26]][port]; }
         let signals = esp_periph::i2s::RxSignals { data, clock, input_select_bit: 7, output_mask: 0x3ff };
         self.inner.receive(cycles, now, false, &gpio.gpio, signals, sources)
     }
@@ -381,6 +387,21 @@ impl SocBus {
 
 #[cfg(test)]
 mod tests {
+    /// IDF's full duplex: the receiver has no clock of its own, and runs while the transmitter does.
+    #[test]
+    fn a_duplex_receiver_runs_on_the_transmitters_clock() {
+        use super::*;
+        let mut i = ClassicI2s::new();
+        // 32-bit stereo at 16 kHz; RX_BCK_DIV_NUM is left at another rate.
+        i.write(0xac, 39 | (1 << 8) | (16 << 14));
+        i.write(0xb0, 4 | (8 << 6) | (32 << 12) | (32 << 18));
+        i.write(8, (1 << 18) | (1 << 7) | (1 << 5));
+        assert!(!i.inner.rx_running(), "nothing clocks it");
+        i.write(8, (1 << 18) | (1 << 7) | (1 << 5) | (1 << 4));
+        assert_eq!((i.inner.rx_running(), i.inner.rx_rate()), (true, Some(16_000)));
+        i.write(8, (1 << 7) | (1 << 5) | (1 << 4));
+        assert_eq!(i.inner.rx_rate(), None, "a slave with no master");
+    }
     /// Two buffers in a ring play at the programmed rate, one interrupt each, and the board hears them.
     #[test]
     fn a_descriptor_ring_plays_at_its_rate() {

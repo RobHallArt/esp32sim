@@ -393,9 +393,11 @@ impl SocBus {
 
     fn dma_i2s_rx(&mut self, cycles: u64, port: u32) {
         let Some(ch) = self.periph.gdma.in_channel_for(3 + port) else { return };
-        let signals = esp_periph::i2s::RxSignals { data: if port == 0 { 25 } else { 30 }, clock: if port == 0 { [26, 27] } else { [31, 32] }, input_select_bit: 7, output_mask: 0x3ff };
         let mut bank = self.periph.i2s0.take_pcm_bank();
         let i2s = if port == 0 { &mut self.periph.i2s0 } else { &mut self.periph.i2s1 };
+        // IDF v5.5.4 esp32s3 gpio_sig_map.h:50-71: I2SnI_BCK/WS_OUT, or I2SnO's in full duplex.
+        let clock = match (port, i2s.rx_shares_tx_clock()) { (0, false) => [26, 27], (0, true) => [22, 24], (_, false) => [31, 32], (_, true) => [28, 29] };
+        let signals = esp_periph::i2s::RxSignals { data: if port == 0 { 25 } else { 30 }, clock, input_select_bit: 7, output_mask: 0x3ff };
         let bytes = i2s.receive(cycles, self.cycles, port == 0, &self.periph.gpio, signals, bank.as_deref_mut());
         let eof = i2s.read(0x64);
         self.periph.i2s0.restore_pcm_bank(bank);
