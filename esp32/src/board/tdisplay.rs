@@ -275,7 +275,7 @@ mod tests {
         const SPI3: u32 = 0x3ff6_5000;
         // IO_MUX pad registers (soc/esp32/register/soc/io_mux_reg.h): GPIO0 0x44, GPIO4 0x48, GPIO5 0x6c,
         // GPIO16 0x4c, GPIO18 0x70, GPIO19 0x74, GPIO23 0x8c, GPIO35 0x18; MCU_SEL bits 14:12 (2 = GPIO), FUN_IE bit 9
-        let mut b = crate::bus::SocBus::new(4 << 20, [0; 6]);
+        let mut b = crate::bus::SocBus::new(4 << 20, [0; 6]); b.set_spi_wire(false, false);
         b.board = Box::new(TtgoTDisplay::new());
         b.attach_board_devices();
         for off in [0x44, 0x18] { b.write32(IO_MUX + off, (2 << 12) | (1 << 9)).unwrap(); }

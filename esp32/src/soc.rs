@@ -54,7 +54,13 @@ impl Soc for Esp32 {
     fn irqs(bus: &SocBus, out: &mut [u32]) {
         bus.periph.all_cpu_lines(out);
     }
-    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+    #[inline(always)]
+    fn select_core(bus: &mut SocBus, core: usize) { bus.spi_wire.core = core; }
+    #[inline(always)]
+    fn round_closed(bus: &mut SocBus, cores: &[Cpu]) { bus.spi_wire.round_closed(cores); }
+    fn peripheral_event(bus: &mut SocBus, cores: &mut [Cpu]) {
+        let scale = bus.periph.cpu_scale_half();
+        bus.spi_wire.event(cores, |cpu| cpu * scale / 2);
         if bus.deep_sleep {
             // The digital domain loses CPU state; park its snapshots using the existing
             // idle path. Only an RTC wake/system reset may release them, never a digital
@@ -135,9 +141,13 @@ impl esp_soc::SocBus for SocBus {
             n => Some(self.cpu_cycles_for_bus(u64::from(n)).max(1)),
         };
         let uart = self.periph.uart_input_deadline().map(|n| self.cpu_cycles_for_bus(n).max(1));
-        let timer = timer.into_iter().chain(uart).min();
+        let timer = timer.into_iter().chain(uart).chain(esp_soc::SocBus::round_deadline(self)).min();
         if !self.pins_active { return timer; }
         timer.into_iter().chain(self.board.next_deadline().map(|n| self.cpu_cycles_for_bus(n.saturating_sub(self.cycles)).max(1))).min()
+    }
+    #[inline]
+    fn round_deadline(&self) -> Option<u64> {
+        self.spi_wire.deadline().map(|at| self.cpu_cycles_for_bus(at.saturating_sub(self.cycles)).max(1))
     }
     /// EX274. `next_deadline` covers the timer groups, the legacy FRC timers, LEDC, RMT, queued
     /// UART input, a held UART interrupt and the board (whose contract is to report every
@@ -183,6 +193,7 @@ impl esp_soc::SocBus for SocBus {
     }
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
         self.deep_sleep = false;
+        self.spi_wire.reset();
         self.pif_zero_reads = 0;
         self.reset_psram();
         self.ble.restore_flash(&mut self.flash);
@@ -346,7 +357,7 @@ impl esp_soc::SocBus for SocBus {
         for (pin, millivolts) in self.periph.adc.dac_outputs() { lines.push(format!("[dac] GPIO{pin}: {millivolts} mV")); }
         for (index, spi) in self.periph.spi.iter().enumerate() {
             if spi.transfers != 0 {
-                lines.push(format!("[emu] spi{}: {} transfers", index + 2, spi.transfers));
+                lines.push(format!("[emu] spi{}: {} transfers, {} waits slept", index + 2, spi.transfers, self.spi_wire.sleeps));
             }
         }
         if self.periph.rmt.tx_count != 0 {

@@ -219,7 +219,7 @@ mod tests {
         const IO_MUX: u32 = 0x3ff4_9000;
         const SPI2: u32 = 0x3ff6_4000;
         const SPI3: u32 = 0x3ff6_5000;
-        let mut b = crate::bus::SocBus::new(4 << 20, [0; 6]);
+        let mut b = crate::bus::SocBus::new(4 << 20, [0; 6]); b.set_spi_wire(false, false);
         b.board = Box::new(Cyd::new());
         b.attach_board_devices();
         // IO_MUX: GPIO2 0x40, GPIO15 0x3c, GPIO33 0x20 (soc/esp32/register/soc/io_mux_reg.h, IDF v5.5.4; same offsets in v4.4); MCU_SEL = 2 (GPIO)

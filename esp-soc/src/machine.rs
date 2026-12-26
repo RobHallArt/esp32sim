@@ -529,7 +529,7 @@ impl<S: Soc> Machine<S> {
         if !*self.bus.irq_dirty() { return; }
         *self.bus.irq_dirty() = false;
         if self.bus.refresh_irq() { self.present_irqs(); }
-        S::peripheral_event(&self.bus, &mut self.cores);
+        S::peripheral_event(&mut self.bus, &mut self.cores);
     }
     fn present_irqs(&mut self) {
         let mut irqs = [<S::Core as Core>::Irq::default(); 4];
@@ -865,6 +865,7 @@ impl<S: Soc> Machine<S> {
                 // timer delta cannot shorten that original round, which must match VQ-off.
                 let quantum = self.cores.iter().enumerate().filter(|(i, _)| on[*i] && idle[*i])
                     .filter_map(|(_, core)| core.cycles_until_wake())
+                    .chain(self.bus.round_deadline())
                     .fold(self.quantum, |limit, wake| limit.min(wake.max(1)));
                 if self.max_cycles != u64::MAX { quantum.min(self.bus.cpu_cycles_for_bus(self.max_cycles - self.bus.cycles())) } else { quantum }
             };
@@ -1182,10 +1183,11 @@ impl<S: Soc> Machine<S> {
         // device models only change state when they run, so the lines are re-derived after a
         // flush or a register write and never on a fixed cadence
         let ticked = self.bus.tick(cycles as u32) != 0;
+        S::round_closed(&mut self.bus, &self.cores);
         if *self.bus.irq_dirty() || ticked {
             *self.bus.irq_dirty() = false;
             if self.bus.refresh_irq() { self.present_irqs(); }
-            S::peripheral_event(&self.bus, &mut self.cores);
+            S::peripheral_event(&mut self.bus, &mut self.cores);
         }
         let script_stopped = self.after_round_rest();
         self.observe_round();

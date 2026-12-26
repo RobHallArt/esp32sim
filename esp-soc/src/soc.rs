@@ -125,7 +125,11 @@ pub trait Soc: 'static {
     /// Cold peripheral-change boundary, after interrupt presentation. A chip that powers
     /// its CPUs off can park them here without adding a sleep poll to instruction dispatch.
     #[inline]
-    fn peripheral_event(_bus: &Self::Bus, _cores: &mut [Self::Core]) {}
+    fn peripheral_event(_bus: &mut Self::Bus, _cores: &mut [Self::Core]) {}
+    /// Device time has just caught up with the cores: the place for a bus that needs to know how
+    /// far into the next round a core is when it touches a device.
+    #[inline(always)]
+    fn round_closed(_bus: &mut Self::Bus, _cores: &[Self::Core]) {}
     /// Optional function-entry substitutions, resolved from a guest ELF by the chip.
     fn function_hooks(_bus: &Self::Bus) -> &[u32] { &[] }
     fn function_hook(_core: &mut Self::Core, _bus: &mut Self::Bus) -> bool { false }
@@ -227,6 +231,9 @@ pub trait SocBus: Bus {
     fn cpu_cycles_for_bus(&self, cycles: u64) -> u64 { cycles }
     /// CPU cycles from the current device horizon to the next transition that may wake a core.
     fn next_deadline(&self) -> Option<u64> { None }
+    /// CPU cycles to a transition that must also bound a round in which a core is busy.
+    #[inline(always)]
+    fn round_deadline(&self) -> Option<u64> { None }
     /// How many CPU cycles a machine whose cores all sleep may skip in one step, when that is more
     /// than `Soc::IDLE_CHUNK`: nonzero only while `next_deadline` or the limit itself bounds every
     /// timed change of the bus, and no further than they can see. The limit bounds what a round does

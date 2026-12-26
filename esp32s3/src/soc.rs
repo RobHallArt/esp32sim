@@ -51,7 +51,7 @@ impl Soc for S3 {
     /// In deep sleep (`RtcCntl`, entered at SLEEP_EN) the digital domain is off: both cores stay
     /// parked, whatever an interrupt line does, until the RTC wake resets them. The machine calls
     /// this at the end of the round that wrote SLEEP_EN.
-    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+    fn peripheral_event(bus: &mut SocBus, cores: &mut [Cpu]) {
         if bus.periph.rtc.deep_sleep {
             for core in cores { core.waiting = true; core.intenable = 0; core.interrupt = 0; }
         }

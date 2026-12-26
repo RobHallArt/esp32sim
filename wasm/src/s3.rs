@@ -129,6 +129,19 @@ pub unsafe extern "C" fn esp32sim_set_spi2_timing(e: *mut Emu, enabled: u32) -> 
     0
 }
 
+/// Classic ESP32 SPI2/SPI3: 0 finishes transfers at once, 1 gives them their time on the wire,
+/// 2 also lets a core sleep through a loop on CMD.USR (the default). Returns 1 for other chips.
+///
+/// # Safety
+/// `e` must be a live exclusively borrowed emulator.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_set_spi_wire(e: *mut Emu, mode: u32) -> u32 {
+    let e = unsafe { &mut *e };
+    let crate::MachineKind::Esp32(m) = &mut e.m else { return 1 };
+    m.bus.set_spi_wire(mode >= 1, mode >= 2);
+    0
+}
+
 /// Select the measured CO5300 TE waveform before boot. Returns 1 for other boards or after boot.
 ///
 /// # Safety

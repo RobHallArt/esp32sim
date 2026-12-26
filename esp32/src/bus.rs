@@ -81,6 +81,7 @@ pub struct SocBus {
     pub(crate) ena_hold: u8,
     /// Unmapped `0x5000_2000..0x6000_0000` PIF reads since boot (first logged under `--log-periph` / `--debug mmio`).
     pub(crate) pif_zero_reads: u64,
+    pub(crate) spi_wire: crate::spi::SpiWire,
 }
 
 /// Re-derivations of the interrupt lines (`refresh_irq`) a newly enabled UART interrupt waits for. The first is the
@@ -126,6 +127,7 @@ impl SocBus {
             ble: Default::default(),
             ena_hold: 0,
             pif_zero_reads: 0,
+            spi_wire: crate::spi::SpiWire::new(),
             deep_sleep: false,
             psram: Vec::new(),
         };
@@ -306,6 +308,11 @@ impl SocBus {
         };
         if let (Some(i), Some(before)) = (uart_fifo, uart_level) {
             if self.periph.uart[i].irq_sources() != before { self.irq_dirty = true; }
+        }
+        if matches!(a, 0x3ff6_4000 | 0x3ff6_5000) && self.spi_wire.sleep {
+            let spi = ((a >> 12) & 1) as usize;
+            // Ends the core's step here, so that `SpiWire::event` sees it.
+            if self.periph.spi[spi].on_wire { self.spi_wire.polled = Some(spi); self.irq_dirty = true; }
         }
         match size {
             1 => (w >> ((addr & 3) * 8)) & 0xff,
@@ -496,6 +503,8 @@ impl SocBus {
             }
         }
     }
+    /// SPI2/SPI3 wire time, and whether cores sleep through loops on CMD.USR.
+    pub fn set_spi_wire(&mut self, timed: bool, sleep: bool) { self.spi_wire.timed = timed; self.spi_wire.sleep = sleep; }
     pub(crate) fn dma_read_word(&mut self, addr: u32) -> Option<u32> {
         let range = dma_range(addr, 4)?;
         Some(u32::from_le_bytes(self.dram.get(range)?.try_into().ok()?))
@@ -626,15 +635,34 @@ impl SocBus {
                     None => self.periph.spi[index].dma_fault(false),
                 }
             }
-            let cs = transfer.cs;
-            let keep_cs = transfer.keep_cs;
-            self.periph.spi[index].finish(transfer, &rx, out_eof, in_eof);
-            if !keep_cs {
-                if let Some((cs, polarity)) = cs {
-                    self.periph
-                        .gpio
-                        .set_output_signal(cs_signals[cs], !polarity, true);
-                }
+            let wire = transfer.apb_clocks * self.periph.apb_divider();
+            let transfer = crate::spi::InFlight { done_at: self.cycles + wire, transfer, rx, out_eof, in_eof };
+            if self.spi_wire.timed && wire != 0 {
+                self.periph.spi[index].on_wire = true;
+                self.spi_wire.begin(index, transfer);
+            } else {
+                self.finish_gp_spi(index, transfer);
+            }
+        }
+    }
+    fn finish_gp_spi(&mut self, index: usize, t: crate::spi::InFlight) {
+        let (cs, keep_cs) = (t.transfer.cs, t.transfer.keep_cs);
+        self.periph.spi[index].on_wire = false;
+        self.periph.spi[index].finish(t.transfer, &t.rx, t.out_eof, t.in_eof);
+        if !keep_cs {
+            if let Some((cs, polarity)) = cs {
+                let (_, _, _, cs_signals) = crate::spi::signals(index + 2);
+                self.periph.gpio.set_output_signal(cs_signals[cs], !polarity, true);
+            }
+        }
+    }
+    /// Finish the transfers whose last clock has gone out.
+    fn spi_step(&mut self) {
+        for index in 0..2 {
+            if self.spi_wire.in_flight[index].as_ref().is_some_and(|t| t.done_at <= self.cycles) {
+                let t = self.spi_wire.in_flight[index].take().unwrap();
+                self.finish_gp_spi(index, t);
+                self.irq_dirty = true;
             }
         }
     }
@@ -712,6 +740,7 @@ impl Bus for SocBus {
         self.irq_dirty |= irq_changed;
         if self.deep_sleep { self.timer_wake(); }
         self.i2s_step(elapsed);
+        self.spi_step();
         self.flush_rmt();
         self.flush_gpio();
 
@@ -777,6 +806,26 @@ mod tests {
             assert!(!b.irq_dirty, "{ena:#x}: and the lines are clean again");
             assert_eq!(esp_soc::SocBus::next_deadline(&b), None, "{ena:#x}");
         }
+    }
+
+    /// 64 bytes at 40 MHz, as Arduino's SPI sends pixels: 512 bits of 6 CPU cycles at 240 MHz.
+    #[test]
+    fn spi_transfer_holds_usr_for_its_time_on_the_wire() {
+        const SPI3: u32 = 0x3ff6_5000;
+        let mut b = SocBus::new(0, [0; 6]);
+        b.write32(0x3ff4_8070, 1 << 27).unwrap();               // PLL: 80 MHz APB
+        b.write32(SPI3 + 0x18, 1 << 12).unwrap();                // CLKCNT_N 1: APB / 2
+        b.write32(SPI3 + 0x1c, 1 << 27).unwrap();                // USR_MOSI
+        b.write32(SPI3 + 0x28, 511).unwrap();
+        b.write32(SPI3, 1 << 18).unwrap();
+        assert_eq!(b.spi_wire.deadline(), Some(3072));
+        b.tick(3071 * 2 / b.periph.cpu_scale_half() as u32);
+        assert_ne!(b.read32(SPI3).unwrap() & (1 << 18), 0, "busy to the last clock");
+        assert_eq!(b.periph.spi[1].transfers, 0);
+        b.tick(1);
+        assert_eq!(b.read32(SPI3).unwrap() & (1 << 18), 0);
+        assert_eq!(b.periph.spi[1].transfers, 1);
+        assert_eq!(b.spi_wire.deadline(), None);
     }
 
     /// Masking a UART interrupt, or rewriting the bits already enabled, reaches the line at once and holds nothing.
@@ -1229,7 +1278,7 @@ mod tests {
 
     #[test]
     fn classic_spi_dma_walks_native_descriptors_and_stores_loopback_rx() {
-        let mut b = SocBus::new(4 << 20, [0; 6]);
+        let mut b = SocBus::new(4 << 20, [0; 6]); b.set_spi_wire(false, false);
         b.board = crate::spi::make_board("loopback").unwrap();
         let (tx_desc, rx_desc, tx_buf, rx_buf) =
             (0x3ffb_0100, 0x3ffb_0140, 0x3ffb_0200, 0x3ffb_0240);

@@ -33,7 +33,7 @@ impl Soc for C3 {
     fn irqs(bus: &SocBus, out: &mut [Option<u32>]) { out[0] = if bus.periph.rtc.deep_sleep { None } else { bus.periph.intc.lines.pending() }; }
     /// The core stays parked in deep sleep until the RTC wake resets it. The SLEEP_EN write that enters it
     /// (`RtcCntl`) sets `irq_dirty`, as every write but an INT_ENA one does, so this runs right after it.
-    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+    fn peripheral_event(bus: &mut SocBus, cores: &mut [Cpu]) {
         if bus.periph.rtc.deep_sleep { for core in cores { core.waiting = true; core.irq = None; } }
     }
 }

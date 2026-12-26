@@ -17,6 +17,83 @@ pub(crate) struct Transfer {
     pub dma_rx: bool,
     pub cs: Option<(usize, bool)>,
     pub keep_cs: bool,
+    /// Time on the wire, in APB (80 MHz) clocks.
+    pub apb_clocks: u64,
+}
+
+/// A transaction whose bytes the board has, and whose clocks are still going out.
+pub(crate) struct InFlight {
+    pub done_at: u64,
+    pub transfer: Transfer,
+    pub rx: Vec<u8>,
+    pub out_eof: u32,
+    pub in_eof: u32,
+}
+
+/// A core that found CMD.USR busy: where, on which controller, and when (its CCOUNT).
+#[derive(Clone, Copy)]
+pub(crate) struct Poll { pub pc: u32, pub spi: usize, pub ccount: u32 }
+
+/// Two busy reads at one PC, this many cycles apart at most, are a wait loop.
+const POLL_LOOP: u32 = 64;
+
+/// Wire time of the GP-SPI masters, and cores asleep in a loop on CMD.USR.
+///
+/// Such a loop can only end when the transfer does or when an interrupt arrives, so the core
+/// sleeps to whichever is first, as in `waiti`, instead of running it.
+pub(crate) struct SpiWire {
+    /// Transfers take their time on the wire. Off: they finish at once, as before.
+    pub timed: bool,
+    /// Wait loops sleep. Off: they run.
+    pub sleep: bool,
+    pub in_flight: [Option<InFlight>; 2],
+    pub core: usize,
+    round: [u32; 2],
+    started: [bool; 2],
+    pub polled: Option<usize>,
+    last: [Option<Poll>; 2],
+    asleep: [Option<Poll>; 2],
+    pub sleeps: u64,
+}
+
+impl SpiWire {
+    pub fn new() -> Self {
+        Self { timed: true, sleep: true, in_flight: [None, None], core: 0, round: [0; 2], started: [false; 2],
+            polled: None, last: [None; 2], asleep: [None; 2], sleeps: 0 }
+    }
+    pub fn reset(&mut self) { *self = Self { timed: self.timed, sleep: self.sleep, sleeps: self.sleeps, ..Self::new() }; }
+    pub fn round_closed(&mut self, cores: &[xtensa_lx7::Cpu]) {
+        for (at, core) in self.round.iter_mut().zip(cores) { *at = core.ccount; }
+    }
+    pub fn begin(&mut self, spi: usize, transfer: InFlight) { self.in_flight[spi] = Some(transfer); self.started[spi] = true; }
+    pub fn deadline(&self) -> Option<u64> { self.in_flight.iter().flatten().map(|t| t.done_at).min() }
+    /// After a step that touched a device, or a tick that changed one.
+    pub fn event(&mut self, cores: &mut [xtensa_lx7::Cpu], bus_cycles: impl Fn(u64) -> u64) {
+        // The bus clock stands at the start of the round. Count the part of it this core has run.
+        for spi in 0..2 {
+            if !std::mem::take(&mut self.started[spi]) { continue; }
+            let into = cores[self.core].ccount.wrapping_sub(self.round[self.core]);
+            if into < 0x1_0000 { if let Some(t) = &mut self.in_flight[spi] { t.done_at += bus_cycles(u64::from(into)); } }
+        }
+        for (i, core) in cores.iter_mut().enumerate().take(2) {
+            let Some(p) = self.asleep[i] else { continue };
+            // An interrupt woke it: it reads the register again when it comes back.
+            if !core.waiting || core.pc != p.pc { self.asleep[i] = None; continue; }
+            if self.in_flight[p.spi].is_none() { core.waiting = false; self.asleep[i] = None; }
+        }
+        if let Some(spi) = self.polled.take() {
+            let core = &mut cores[self.core];
+            let now = Poll { pc: core.pc, spi, ccount: core.ccount };
+            let looping = self.last[self.core].is_some_and(|p| p.pc == now.pc && p.spi == spi && now.ccount.wrapping_sub(p.ccount) <= POLL_LOOP);
+            self.last[self.core] = Some(now);
+            if looping && !core.waiting && self.in_flight[spi].is_some() {
+                core.waiting = true;
+                self.asleep[self.core] = Some(now);
+                self.last[self.core] = None;
+                self.sleeps += 1;
+            }
+        }
+    }
 }
 
 /// The original ESP32 GP-SPI register block. Unlike later chips, its DMA link engine is part of
@@ -25,6 +102,8 @@ pub struct ClassicGpSpi {
     regs: RegRam,
     w: [u32; 16],
     pending: Option<Transfer>,
+    /// Its clocks are still going out (`SpiWire::in_flight`).
+    pub(crate) on_wire: bool,
     out_active: bool,
     in_active: bool,
     dma_int_ena: u32,
@@ -45,6 +124,7 @@ impl ClassicGpSpi {
             regs: RegRam::new(),
             w: [0; 16],
             pending: None,
+            on_wire: false,
             out_active: false,
             in_active: false,
             dma_int_ena: 0,
@@ -56,7 +136,7 @@ impl ClassicGpSpi {
 
     pub fn read(&self, off: u32) -> u32 {
         match off {
-            0x00 => (self.regs.read(0) & !USR) | if self.pending.is_some() { USR } else { 0 },
+            0x00 => (self.regs.read(0) & !USR) | if self.pending.is_some() || self.on_wire { USR } else { 0 },
             0x80..=0xbc => self.w[((off - 0x80) / 4) as usize],
             0x10c => (self.out_active as u32) << 1 | self.in_active as u32,
             0x110 => self.dma_int_ena,
@@ -70,7 +150,7 @@ impl ClassicGpSpi {
         match off {
             0x00 => {
                 self.regs.write(0, v & !USR);
-                if v & USR != 0 && self.pending.is_none() {
+                if v & USR != 0 && self.pending.is_none() && !self.on_wire {
                     self.start();
                 }
             }
@@ -146,7 +226,23 @@ impl ClassicGpSpi {
             dma_rx: self.in_active && rx_len != 0,
             cs,
             keep_cs: pin & (1 << 30) != 0,
+            apb_clocks: self.apb_clocks(),
         });
+    }
+
+    /// The transaction's clocks, one data line, without CS setup and hold. SPI_CLOCK (0x18):
+    /// CLK_EQU_SYSCLK bit 31, CLKDIV_PRE 30:18, CLKCNT_N 17:12. SPI_USER (0x1c): DOUTDIN bit 0,
+    /// USR_DUMMY bit 29; SPI_USER1 (0x20): USR_DUMMY_CYCLELEN 7:0.
+    fn apb_clocks(&self) -> u64 {
+        let (clock, user, user1) = (self.regs.read(0x18), self.regs.read(0x1c), self.regs.read(0x20));
+        let per_bit = if clock & (1 << 31) != 0 { 1 } else { (u64::from((clock >> 18) & 0x1fff) + 1) * (u64::from((clock >> 12) & 63) + 1) };
+        let phase = |bit: u32, n: u32| if user & bit != 0 { u64::from(n) + 1 } else { 0 };
+        let mosi = phase(USER_MOSI, self.regs.read(0x28) & 0x00ff_ffff);
+        let miso = phase(USER_MISO, self.regs.read(0x2c) & 0x00ff_ffff);
+        let data = if user & 1 != 0 { mosi.max(miso) } else { mosi + miso };
+        let bits = phase(USER_COMMAND, self.regs.read(0x24) >> 28) + phase(USER_ADDR, (user1 >> 26) & 63)
+            + phase(1 << 29, user1 & 0xff) + data;
+        bits * per_bit
     }
 
     pub(crate) fn dma_links(&self) -> (u32, u32) {

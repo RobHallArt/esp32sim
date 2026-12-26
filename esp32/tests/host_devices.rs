@@ -105,7 +105,7 @@ fn physical_spi_excludes_released_and_high_selects() {
             self.0.lock().unwrap().push(pins); vec![0xa5; len]
         }
     }
-    let mut b = bus(); let routes = Arc::new(Mutex::new(Vec::new())); b.board = Box::new(SpiBoard(routes.clone())); b.attach_board_devices();
+    let mut b = bus(); b.set_spi_wire(false, false); let routes = Arc::new(Mutex::new(Vec::new())); b.board = Box::new(SpiBoard(routes.clone())); b.attach_board_devices();
     // SPI2 native clock/MOSI GPIO14/13, software CS GPIO4.
     for addr in [0x3ff4_9030, 0x3ff4_9038] { b.write32(addr, (1 << 12) | (1 << 9)).unwrap(); }
     b.write32(0x3ff4_9048, (2 << 12) | (1 << 9)).unwrap();
