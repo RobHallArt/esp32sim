@@ -200,7 +200,10 @@ impl esp_soc::SocBus for SocBus {
         self.ble.reset(self.cycles, periph::CPU_HZ);
         let cause = self.periph.rtc.0.reset_cause;
         let mut old = std::mem::replace(&mut self.periph, Peripherals::new(mac));
-        for port in 0..2 { self.periph.i2s[port].inner.keep_rx_input(&mut old.i2s[port].inner); }
+        for port in 0..2 {
+            self.periph.i2s[port].inner.keep_rx_input(&mut old.i2s[port].inner);
+            self.periph.i2s[port].inner.take_capture(&mut old.i2s[port].inner);
+        }
         self.periph.restore_rtc_analog(old.adc);
         self.periph.gpio.restore_inputs(&old.gpio);
         self.periph.spi0.0.jedec = old.spi0.0.jedec;
@@ -322,9 +325,9 @@ impl esp_soc::SocBus for SocBus {
     fn i2s_input(&mut self, port: usize) -> Option<&mut esp_periph::i2s::PcmInput> {
         self.periph.i2s.get_mut(port).map(|i| i.inner.rx_input())
     }
-    fn audio(&self) -> (&[i16], u32) {
-        (&[], 44_100)
-    }
+    fn audio(&self) -> (&[i16], u32) { let a = self.periph.audio(); (&a.pcm, a.sample_rate) }
+    fn audio_frames(&self) -> u64 { self.periph.audio().frames_out }
+    fn keep_audio(&mut self) { for i2s in &mut self.periph.i2s { i2s.inner.keep_pcm = true; } }
     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> {
         (0..periph::NUM_SOURCES)
             .filter(|&source| self.periph.dport.map[core][source] == line)

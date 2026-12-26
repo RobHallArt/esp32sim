@@ -461,7 +461,17 @@ impl SocBus {
             self.periph.gdma.out[ch].buf_pos += take as u32;
             need -= take;
         }
-        if !samples.is_empty() { let i2s = if which == 0 { &mut self.periph.i2s0 } else { &mut self.periph.i2s1 }; i2s.capture(&samples); }
+        if samples.is_empty() { return; }
+        let i2s = if which == 0 { &mut self.periph.i2s0 } else { &mut self.periph.i2s1 };
+        i2s.capture(&samples);
+        let rate = i2s.sample_rate;
+        // ESP-IDF v5.5.4 esp32s3 gpio_sig_map.h:51-67: I2S0O/I2S1O_BCK_OUT, _WS_OUT and _SD_OUT.
+        let [bclk, ws, data] = [[22, 24, 25], [28, 29, 30]][which];
+        let routes = esp_soc::pins::ChipPins::S3.routes(&self.periph.gpio, &self.periph.io_mux);
+        let mask = |signal| routes.output_pins(signal).fold(0, |mask, pin| mask | 1u64 << pin);
+        let pins = esp_soc::board::I2sPins { bclk: mask(bclk), ws: mask(ws), data: mask(data) };
+        // Only the first channel is kept above: both slots hear it.
+        self.board.i2s_frames(pins, rate, &samples.iter().map(|&s| [s; 2]).collect::<Vec<_>>());
     }
 
     fn fail_dma_out(&mut self, ch: usize) {

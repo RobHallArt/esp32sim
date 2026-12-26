@@ -22,6 +22,14 @@ pub struct SpiPins {
     pub cs: u64,
 }
 
+/// Where the matrix sends a standard I2S transmitter's clocks and data. Masks, as a signal may be on several pins.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct I2sPins {
+    pub bclk: u64,
+    pub ws: u64,
+    pub data: u64,
+}
+
 /// A change to what powers a board, from a script (`power ...`) or the page. `FromStr` reads the
 /// script's words: `battery <mV> <percent>`, `battery none`, `usb <0|1>`, `key <0|1>`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,6 +84,9 @@ pub trait BoardModel {
     /// GPIO matrix has that channel routed to. Drivers that take a fresh channel per refresh
     /// (the Arduino NeoPixel one does) make the channel meaningless; the pin names the strip.
     fn rmt_frame(&mut self, _pin: u8, _bits: &[bool]) {}
+    /// Audio an I2S transmitter has just finished sending: `rate` frames a second, `[left, right]` each,
+    /// the wire's samples scaled to 16 bits.
+    fn i2s_frames(&mut self, _pins: I2sPins, _rate: u32, _frames: &[[i16; 2]]) {}
     /// Bytes a GP-SPI master (`host` = 2 or 3) shifted out on MOSI.
     fn spi_tx(&mut self, _host: u8, _data: &[u8]) {}
     /// One complete GP-SPI transaction. The default preserves transmit-only boards and models an

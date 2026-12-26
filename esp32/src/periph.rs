@@ -231,7 +231,7 @@ pub struct ClassicGpio {
     io_mux: RegRam,
     /// Pad registers re-laid for the shared pin router: pad n at 4 + 4n, with classic MCU_SEL 2
     /// (GPIO matrix) stored as function 1 and classic function 1 as 2, as on S3/C3/C6.
-    route_mux: RegRam,
+    pub(crate) route_mux: RegRam,
     external: u64,
     signal_out: [bool; 256],
     signal_oe: [bool; 256],
@@ -1277,6 +1277,11 @@ impl Peripherals {
             || self.i2s.iter().any(|i2s| i2s.streaming())
             || self.rtc.0.ram.read(0x8c) & (1 << 31) != 0
     }
+    /// The I2S controller that has played most, whose samples are the board's audio output.
+    pub(crate) fn audio(&self) -> &esp_periph::I2s {
+        let [a, b] = [&self.i2s[0].inner, &self.i2s[1].inner];
+        if b.frames_out > a.frames_out { b } else { a }
+    }
     pub fn cycles_until_timer(&self) -> u32 {
         let mut best = self.rtc.next_deadline().map_or(u64::MAX, |t| t.saturating_sub(1) * 1600);
         for timer in &self.timg {
@@ -1288,6 +1293,9 @@ impl Peripherals {
             if let Some(t) = device.next_deadline() {
                 best = best.min(t.saturating_sub(1).saturating_mul(self.apb_divider()));
             }
+        }
+        for i2s in &self.i2s {
+            if let Some(c) = i2s.tx_deadline() { best = best.min(c); }
         }
         if self.frc_on {
             if let Some(c) = self.frc.apb_deadline_cycles(self.apb_divider()) { best = best.min(c); }

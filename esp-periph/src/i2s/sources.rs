@@ -36,6 +36,7 @@ impl PcmSource {
         if !valid { return Err("PCM source needs distinct GPIOs in 0..49"); }
         Ok(Self { pins: Some(pins), queue: ClockedQueue::new(rate, [0; 2], false)?, tone: None, clip: None })
     }
+    pub fn pins(&self) -> Option<PcmPins> { self.pins }
     pub fn queued_frames(&self) -> usize { self.queue.frames.len() }
     /// Routed sources retain the newest two seconds; per-port input accepts up to 65536 frames.
     pub fn push(&mut self, frames: &[[i16; 2]]) -> usize {

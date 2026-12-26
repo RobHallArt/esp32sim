@@ -8,7 +8,8 @@
 //! which it wants to be called next. `esp32sim_board_poke` delivers the mailbox between runs.
 use super::Emu;
 use esp_periph::i2c::I2cDevice;
-use esp_soc::board::{BoardEdge, BoardModel, SpiPins, VirtualCycle};
+use esp_periph::i2s::{PcmPins, PcmSource};
+use esp_soc::board::{BoardEdge, BoardModel, I2sPins, SpiPins, VirtualCycle};
 use std::cell::UnsafeCell;
 use std::rc::Rc;
 
@@ -32,6 +33,8 @@ extern "C" {
     fn host_board_gpio(cycle: f64, high_lo: u32, high_hi: u32, enabled_lo: u32, enabled_hi: u32);
     /// A finished RMT transmission on this pin, a byte (0 or 1) for each bit.
     fn host_board_rmt(cycle: f64, pin: u32, bits: *const u8, len: usize);
+    /// Audio an I2S transmitter has sent, with the pins its signals are routed to: left and right in turn, 16 bits each.
+    fn host_board_i2s(cycle: f64, bclk_lo: u32, bclk_hi: u32, ws_lo: u32, ws_hi: u32, data_lo: u32, data_hi: u32, rate: u32, samples: *const i16, frames: usize);
     /// An SPI transaction, with the pins its signals are routed to. `rx` is what an open MISO reads.
     fn host_board_spi(sclk_lo: u32, sclk_hi: u32, mosi_lo: u32, mosi_hi: u32, miso: i32, tx: *const u8, tx_len: usize, rx: *mut u8, rx_len: usize);
     /// The address phase of an I2C transfer; pins are -1 when the controller's are not known. Returns 1 to acknowledge.
@@ -106,6 +109,13 @@ impl BoardModel for HostBoard {
     fn rmt_frame(&mut self, pin: u8, bits: &[bool]) {
         // SAFETY: a `bool` is one byte, 0 or 1.
         unsafe { host_board_rmt(self.cycle as f64, u32::from(pin), bits.as_ptr() as *const u8, bits.len()); }
+    }
+    fn i2s_frames(&mut self, pins: I2sPins, rate: u32, frames: &[[i16; 2]]) {
+        // SAFETY: the samples live through the call, and the page doesn't keep them.
+        unsafe {
+            host_board_i2s(self.cycle as f64, pins.bclk as u32, (pins.bclk >> 32) as u32, pins.ws as u32, (pins.ws >> 32) as u32,
+                pins.data as u32, (pins.data >> 32) as u32, rate, frames.as_ptr() as *const i16, frames.len());
+        }
     }
     fn uses_spi_pins(&self) -> bool { true }
     fn spi_transfer_pins(&mut self, _host: u8, pins: SpiPins, tx: &[u8], rx_len: usize) -> Vec<u8> {
@@ -233,4 +243,30 @@ pub unsafe extern "C" fn esp32sim_board_pwm_duty(e: *mut Emu, pin: u32) -> i32 {
 pub unsafe extern "C" fn esp32sim_board_pwm_hz(e: *mut Emu, pin: u32) -> f64 {
     // SAFETY: the caller provides access to a live emulator.
     unsafe { &mut *e }.m.bus().pwm_output(pin as u8).map_or(0.0, |(hz, _)| hz)
+}
+
+/// Sound for the I2S microphone wired to these pins: mono 16-bit samples at `rate` a second, which
+/// follow those sent before. Several microphones may be wired up. Returns 1 if the pins can't be.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access, and `samples` must be
+/// readable for `len` samples.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_board_microphone(e: *mut Emu, bclk: u32, ws: u32, data: u32, rate: u32, samples: *const i16, len: usize) -> u32 {
+    let (Ok(bclk), Ok(ws), Ok(data)) = (u8::try_from(bclk), u8::try_from(ws), u8::try_from(data)) else { return 1 };
+    let pins = PcmPins::I2s { bclk, ws, data };
+    // SAFETY: the caller provides the samples and exclusive access to a live emulator.
+    let (bus, samples) = unsafe { ((&mut *e).m.bus(), if len == 0 { &[] } else { std::slice::from_raw_parts(samples, len) }) };
+    let Some(bank) = bus.attach_pcm_sources() else { return 1 };
+    let slot = bank.inputs.iter().position(|s| s.as_ref().is_some_and(|s| s.pins() == Some(pins)));
+    let slot = match slot {
+        Some(slot) => slot,
+        None => {
+            let Ok(source) = PcmSource::new(rate, pins) else { return 1 };
+            bank.inputs.push(Some(source));
+            bank.inputs.len() - 1
+        }
+    };
+    let frames: Vec<_> = samples.iter().map(|&s| [s; 2]).collect();
+    bank.inputs[slot].as_mut().map_or(1, |source| { source.push(&frames); 0 })
 }

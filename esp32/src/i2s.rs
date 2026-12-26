@@ -32,7 +32,28 @@ pub struct CameraRx {
     pub reset: bool,
 }
 
+/// The descriptors one step may finish. A ring of empty ones would otherwise never end.
+const TX_DESCRIPTORS_PER_STEP: usize = 64;
+
+/// The transmitter: its descriptor list, played a whole buffer at a time.
+///
+/// ESP-IDF v5.5.4 components/soc/esp32/register/soc/i2s_reg.h: OUT_LINK 0x30 (START 29, STOP 28,
+/// RESTART 30), OUT_EOF_DES_ADDR 0x38, CONF TX_START 4 and TX_RESET 0, FIFO_CONF TX_FIFO_MOD 15:13,
+/// SAMPLE_RATE_CONF TX_BCK_DIV_NUM 5:0 and TX_BITS_MOD 17:12; INT OUT_DONE 11, OUT_EOF 12,
+/// OUT_DSCR_ERR 14, OUT_TOTAL_EOF 16. The buffer is read when its last frame has gone out, so what
+/// software changes while it plays is heard; the FIFO's read-ahead is not modelled.
+#[derive(Default)]
+struct Tx {
+    running: bool,
+    desc: u32,
+    /// What is left of the current buffer, in frames times `CPU_HZ`; the next one starts in time
+    /// even when a step runs over. `None` before its descriptor has been read.
+    left: Option<i64>,
+    over: i64,
+}
+
 pub struct ClassicI2s {
+    tx: Tx,
     pub inner: I2s,
     ram: RegRam,
     dma: esp_periph::gdma::GdmaInCh,
@@ -53,7 +74,7 @@ impl ClassicI2s {
         ram.write(8, CONF_RESET);
         ram.write(0x24, 64);
         ram.write(0x60, LC_CONF_RESET);
-        Self { inner: I2s::new(CPU_HZ), ram, dma: esp_periph::gdma::GdmaInCh { conf1: LC_CONF_RESET & CHECK_OWNER, ..Default::default() }, clock_enabled: false,
+        Self { tx: Tx::default(), inner: I2s::new(CPU_HZ), ram, dma: esp_periph::gdma::GdmaInCh { conf1: LC_CONF_RESET & CHECK_OWNER, ..Default::default() }, clock_enabled: false,
             #[cfg(test)] step_calls: 0, camera_capable: port == 0, camera: None, camera_mode: false }
     }
     /// RXEOF_NUM (0x24) in words: IDF v5.5.4 hal/esp32/include/hal/i2s_ll.h:639-643.
@@ -130,6 +151,32 @@ impl ClassicI2s {
         self.raise(self.dma.int_raw, self.dma.eof_desc);
         self.dma.int_raw = 0;
     }
+    /// Whether the transmitter is moving data. CONF2 LCD_EN (bit 5), the parallel and DAC modes, is not modelled.
+    fn transmitting(&self) -> bool {
+        self.clock_enabled && self.tx.running && self.ram.read(8) & 0x11 == 0x10 && self.ram.read(0xa8) & 0x20 == 0
+    }
+    /// Frames a second. The APLL's rate is not modelled: 44.1 kHz, which is what it is mostly for.
+    fn tx_rate(&self) -> u32 {
+        let (clock, sample) = (self.ram.read(0xac), self.ram.read(0xb0));
+        let (n, b, a) = (u64::from(clock & 255), u64::from((clock >> 8) & 63), u64::from((clock >> 14) & 63));
+        let (a, b) = if a == 0 || b >= a { (1, 0) } else { (a, b) };
+        // A half frame of WS lasts TX_BITS_MOD bit clocks.
+        let clocks = (n * a + b) * u64::from(sample & 63) * 2 * u64::from((sample >> 12) & 63);
+        if clock & (1 << 21) != 0 || clocks == 0 { return 44_100; }
+        ((160_000_000 * a + clocks / 2) / clocks).clamp(1, 1_000_000) as u32
+    }
+    /// Bytes a sample has in memory, and samples a frame takes from it: IDF v5.5.4
+    /// hal/esp32/include/hal/i2s_ll.h:659-690 sets TX_FIFO_MOD 0 (16-bit stereo), 1 (16-bit mono),
+    /// 2 (up to 32-bit stereo) or 3 (mono).
+    fn tx_layout(&self) -> (u32, u32) {
+        let mode = (self.ram.read(0x20) >> 13) & 3;
+        (if mode & 2 != 0 { 4 } else { 2 }, if mode & 1 != 0 { 1 } else { 2 })
+    }
+    /// Bus cycles until the current buffer has gone out.
+    pub(crate) fn tx_deadline(&self) -> Option<u64> {
+        if !self.transmitting() { return None; }
+        Some(self.tx.left.map_or(1, |left| (left.max(1) as u64).div_ceil(u64::from(self.tx_rate()))))
+    }
     /// Whether `i2s_step` moves data with time (it has no deadline).
     pub(crate) fn streaming(&self) -> bool { self.clock_enabled && self.dma.running }
     /// Map the shared channel's GDMA-layout interrupt bits onto classic INT_RAW: IN_DONE 0,
@@ -184,6 +231,12 @@ impl Device for ClassicI2s {
                 if value & (1 << 28) != 0 { self.dma.running = false; }
                 if value & (3 << 29) != 0 { self.dma.desc = 0x3ff0_0000 | (value & 0xfffff); self.dma.buf_pos = 0; self.dma.rx_eof_pos = 0; self.dma.running = true; }
             }
+            0x30 => {
+                // As INLINK_START below: consumed at once, so that a later RMW can't replay it.
+                self.ram.write(off, value & !(1 << 29));
+                if value & (1 << 28) != 0 { self.tx.running = false; }
+                if value & (3 << 29) != 0 { self.tx = Tx { running: true, desc: 0x3ff0_0000 | (value & 0xfffff), left: None, over: 0 }; }
+            }
             0x60 => self.dma.conf1 = value & CHECK_OWNER,
             8 | 0x2c | 0xa8 | 0xac | 0xb0 => self.sync(),
             _ => {}
@@ -232,6 +285,7 @@ impl SocBus {
     #[inline]
     pub(crate) fn i2s_step(&mut self, cycles: u64) {
         for port in 0..2 {
+            if self.periph.i2s[port].transmitting() { self.i2s_tx_step(cycles, port); }
             if !self.periph.i2s[port].clock_enabled || !self.periph.i2s[port].dma.running { continue; }
             #[cfg(test)] { self.periph.i2s[port].step_calls += 1; }
             // Pin-routed sources live on controller 0, as on the other chips.
@@ -259,8 +313,123 @@ impl SocBus {
     }
 }
 
+impl SocBus {
+    fn i2s_tx_step(&mut self, cycles: u64, port: usize) {
+        let i2s = &mut self.periph.i2s[port];
+        let (rate, (bytes, slots)) = (i2s.tx_rate(), i2s.tx_layout());
+        let hz = CPU_HZ as i64;
+        match &mut i2s.tx.left { Some(left) => *left -= (cycles * u64::from(rate)) as i64, None => i2s.tx.over = 0 }
+        let mut raised = 0;
+        for _ in 0..TX_DESCRIPTORS_PER_STEP {
+            let (desc, left, over) = { let tx = &self.periph.i2s[port].tx; (tx.desc, tx.left, tx.over) };
+            if left.is_some_and(|left| left > 0) { break; }
+            let (Some(head), Some(buffer), Some(next)) = (self.dma_read_word(desc), self.dma_read_word(desc + 4), self.dma_read_word(desc + 8)) else {
+                self.periph.i2s[port].tx.running = false;
+                raised |= 1 << 14;
+                break;
+            };
+            let length = (head >> 12) & 0xfff;
+            let Some(left) = left else {
+                self.periph.i2s[port].tx.left = Some(i64::from(length / (bytes * slots)) * hz + over);
+                continue;
+            };
+            let mut frames = Vec::with_capacity((length / (bytes * slots)) as usize);
+            for at in (0..length / (bytes * slots)).map(|i| buffer.wrapping_add(i * bytes * slots)) {
+                let mut sample = |at: u32| self.dma_read_word(at & !3).map_or(0, |word| if bytes == 4 || at & 2 != 0 { (word >> 16) as i16 } else { word as i16 });
+                frames.push(match (bytes, slots) {
+                    // 16-bit mono goes out of each word's upper half first: ESP32 TRM v5.8, I2S FIFO modes.
+                    (2, 1) => [sample(at ^ 2); 2],
+                    (_, 1) => [sample(at); 2],
+                    _ => [sample(at), sample(at + bytes)],
+                });
+            }
+            self.i2s_sent(port, rate, &frames);
+            let tx = &mut self.periph.i2s[port].tx;
+            (tx.over, tx.left) = (left, None);
+            raised |= 1 << 11;
+            if head & (1 << 30) != 0 {
+                raised |= 1 << 12;
+                self.periph.i2s[port].ram.write(0x38, desc);
+            }
+            let tx = &mut self.periph.i2s[port].tx;
+            if next == 0 {
+                tx.running = false;
+                raised |= 1 << 16;
+                break;
+            }
+            tx.desc = next;
+        }
+        if raised != 0 {
+            self.periph.i2s[port].inner.int_raw |= raised;
+            self.irq_dirty = true;
+        }
+    }
+    fn i2s_sent(&mut self, port: usize, rate: u32, frames: &[[i16; 2]]) {
+        if frames.is_empty() { return; }
+        let inner = &mut self.periph.i2s[port].inner;
+        inner.sample_rate = rate;
+        inner.capture(&frames.iter().map(|f| f[0]).collect::<Vec<_>>());
+        if !self.pins_active { return; }
+        // gpio_sig_map.h:62-68,308,352: I2S0O/I2S1O_BCK_OUT, _WS_OUT and _DATA_OUT23, the serial data.
+        let [bclk, ws, data] = [[23, 25, 163], [24, 26, 189]][port];
+        let routes = esp_soc::pins::ChipPins::ESP32.routes(&self.periph.gpio.gpio, &self.periph.gpio.route_mux);
+        let mask = |signal| routes.output_pins(signal).fold(0, |mask, pin| mask | 1u64 << pin);
+        let pins = esp_soc::board::I2sPins { bclk: mask(bclk), ws: mask(ws), data: mask(data) };
+        self.board.i2s_frames(pins, rate, frames);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Two buffers in a ring play at the programmed rate, one interrupt each, and the board hears them.
+    #[test]
+    fn a_descriptor_ring_plays_at_its_rate() {
+        use std::{cell::RefCell, rc::Rc};
+        type Heard = Rc<RefCell<Vec<(esp_soc::board::I2sPins, u32, Vec<[i16; 2]>)>>>;
+        struct Ears(Heard);
+        impl esp_soc::board::BoardModel for Ears {
+            fn name(&self) -> &'static str { "ears" }
+            fn i2s_frames(&mut self, pins: esp_soc::board::I2sPins, rate: u32, frames: &[[i16; 2]]) { self.0.borrow_mut().push((pins, rate, frames.to_vec())); }
+        }
+        let mut b = SocBus::new(0, [0; 6]);
+        let heard = Heard::default();
+        b.board = Box::new(Ears(heard.clone()));
+        b.attach_board_devices();
+        let (base, at) = (0x3ff4_f000, 0x3ffb_0000);
+        b.write32(0x3ff0_00c0, 1 << 4).unwrap();
+        for (i, next) in [(0, 0x10), (1, 0)] {
+            b.write32(at + 16 * i, (1 << 31) | (1 << 30) | (16 << 12) | 16).unwrap();
+            b.write32(at + 16 * i + 4, at + 0x100 + 16 * i).unwrap();
+            b.write32(at + 16 * i + 8, at + next).unwrap();
+            for w in 0..4 { b.write32(at + 0x100 + 16 * i + 4 * w, (0x1000 * (i + 1) + w) << 16).unwrap(); }
+        }
+        // 32-bit stereo at 16 kHz: 160 MHz / (39 + 1/16) / 4 / 64.
+        b.write32(base + 0x20, 2 << 13).unwrap();
+        b.write32(base + 0xac, 39 | (1 << 8) | (16 << 14)).unwrap();
+        b.write32(base + 0xb0, 4 | (32 << 12)).unwrap();
+        // Data on GPIO 27: IO_MUX function 2 (GPIO), output enabled, signal 163.
+        b.write32(0x3ff4_902c, 2 << 12).unwrap();
+        b.write32(0x3ff4_4020, 1 << 27).unwrap();
+        b.write32(0x3ff4_4530 + 4 * 27, 163).unwrap();
+        b.write32(base + 0x30, (at & 0xfffff) | (1 << 29)).unwrap();
+        b.tick(100_000);
+        assert!(heard.borrow().is_empty(), "nothing before TX_START");
+        b.write32(base + 8, 1 << 4).unwrap();
+        b.tick(1);
+        b.tick(4_900);
+        assert!(heard.borrow().is_empty(), "two frames at 16 kHz last 5,000 cycles at 40 MHz");
+        b.tick(101);
+        assert_eq!(b.read32(base + 0xc).unwrap(), (1 << 12) | (1 << 11));
+        assert_eq!(b.read32(base + 0x38).unwrap(), at);
+        assert_eq!(heard.borrow()[0], (esp_soc::board::I2sPins { bclk: 0, ws: 0, data: 1 << 27 }, 16_000, vec![[0x1000, 0x1001], [0x1002, 0x1003]]));
+        for _ in 0..100 { b.tick(5_000); }
+        assert_eq!(heard.borrow().len(), 101, "it keeps time over many buffers");
+        assert_eq!(heard.borrow()[1].2[0], [0x2000, 0x2001]);
+        b.write32(base + 0x30, 1 << 28).unwrap();
+        b.tick(1_000_000);
+        assert_eq!(heard.borrow().len(), 101, "stopped");
+    }
+
     use super::*;
     // Replay volatile RMW operations in esp32-camera v2.1.4 ll_cam.c:250-337.
     // Offsets/bits are from the pinned IDF v4.4.7 i2s_reg.h and i2s_struct.h.
