@@ -75,16 +75,23 @@ struct Program<const N: usize> {
     timed_out: bool,
     /// The ACK of the byte just received, held while the device stretches before the ACK clock.
     held_ack: Option<bool>,
+    /// Classic only: commands take their time on the wire. Off, a command list is done as it starts.
+    timed: bool,
 }
 
 impl I2c { pub fn new() -> Self { Self::with_slots() } }
 /// IDF v5.5.4 esp32 i2c_reg.h: sixteen slots; i2c_ll.h: opcodes 0/1/2/3/4.
-impl I2c<16> { pub fn new_classic() -> Self { Self::with_slots() } }
+impl I2c<16> {
+    pub fn new_classic() -> Self { Self::with_slots() }
+    /// A classic controller whose commands take their time on the wire, as the modern ones' do.
+    pub fn new_classic_timed() -> Self { let mut i = Self::with_slots(); i.program.timed = true; i }
+    pub fn set_timed(&mut self, timed: bool) { self.program.timed = timed; }
+}
 // Non-generic method bodies keep one modern implementation across S3/C3/C6.
 macro_rules! i2c_impl { ($n:literal) => {
 impl I2c<$n> {
     fn with_slots() -> Self {
-        I2c { regs: RegRam::new(), tx: VecDeque::new(), rx: VecDeque::new(), int_raw: 0, int_ena: 0, program: Box::new(Program { cmd: [0; $n], external_clock_config: None, stretch: 0, timed_out: false, held_ack: None }),
+        I2c { regs: RegRam::new(), tx: VecDeque::new(), rx: VecDeque::new(), int_raw: 0, int_ena: 0, program: Box::new(Program { cmd: [0; $n], external_clock_config: None, stretch: 0, timed_out: false, held_ack: None, timed: false }),
               devices: Vec::new(), cur: Vec::new(), remaining: None, pins: None, expect_addr: false, nack: false, log: false, transactions: 0,
               command_index: 0, byte_index: 0 }
     }
@@ -198,6 +205,8 @@ impl I2c<$n> {
     // RC_FAST; XTAL is modeled at 40 MHz and APB at 80 MHz. IDF 4.4 uses a
     // nominal 20 MHz RC clock; this model does not reproduce oscillator calibration.
     fn clock_ticks(&self, cycles: u64) -> u64 {
+        // The classic controller counts APB cycles, with no divider (IDF v5.5.4 esp32 i2c_ll.h i2c_ll_master_cal_bus_clk).
+        if $n == 16 { return cycles.max(1); }
         let c = self.program.external_clock_config.unwrap_or_else(|| self.regs.read(0x54));
         let a = u128::from((c >> 8) & 63);
         let b = u128::from((c >> 14) & 63);
@@ -216,11 +225,12 @@ impl I2c<$n> {
     // S3 i2c_reg.h:16-26, 932-1006 gives 9-bit periods and 7-bit wait-high.
     fn schedule(&mut self) {
         if usize::from(self.command_index) >= $n { self.remaining = None; return; }
-        let mask = 0x1ff;
+        // Classic periods are 14 bits, and SCL_HIGH_PERIOD has no wait-high field (esp32 i2c_reg.h).
+        let mask = if $n == 16 { 0x3fff } else { 0x1ff };
         let cycles = match self.op() {
             1 | 3 if self.program.cmd[usize::from(self.command_index)] & 255 != 0 => {
                 let high = self.regs.read(0x38);
-                let extra = (high >> 9) & 127;
+                let extra = if $n == 16 { 0 } else { (high >> 9) & 127 };
                 ((self.regs.read(0) & mask) + 1 + (high & mask) + extra) * 9
             }
             op @ (6 | 2) => {
@@ -272,9 +282,9 @@ impl I2c<$n> {
         self.command_index = 0;
         self.byte_index = 0;
         self.schedule();
-        // Classic adapter retains its synchronous transaction model; modern controllers
+        // An untimed classic adapter has a synchronous transaction model; modern controllers
         // retain #199's scheduled byte callbacks and clock selection.
-        if $n == 16 { self.advance(u64::MAX); }
+        if $n == 16 && !self.program.timed { self.advance(u64::MAX); }
     }
 
     fn advance(&mut self, mut ticks: u64) {
@@ -396,6 +406,19 @@ impl I2cDevice for Reg8Device {
 #[cfg(test)]
 mod classic_tests {
     use super::*;
+    #[test]
+    fn timed_classic_takes_nine_scl_periods_a_byte() {
+        let mut i = I2c::new_classic_timed();
+        for (off, value) in [(0, 99), (0x38, 100), (0x40, 99), (0x44, 99), (0x48, 99), (0x4c, 99)] { i.write(off, value); }
+        for b in [0x84, 1, 2] { i.write(0x1c, b); }
+        for (n, cmd) in [0, (1 << 11) | 3, 3 << 11].into_iter().enumerate() { i.write(0x58 + 4 * n as u32, cmd); }
+        i.write(4, 1 << 5);
+        let whole = 200 + 3 * 9 * 200 + 200;
+        i.advance(whole - 1);
+        assert_eq!((i.int_raw & INT_TRANS_COMPLETE, i.is_active()), (0, true));
+        i.advance(1);
+        assert_eq!((i.int_raw & INT_TRANS_COMPLETE, i.is_active()), (INT_TRANS_COMPLETE, false));
+    }
     #[test]
     fn classic_executes_sixteen_slots_and_old_stop_opcode() {
         let mut classic = I2c::new_classic();

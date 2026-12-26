@@ -8,6 +8,7 @@ use std::sync::Arc;
 fn put(bus: &mut SocBus, addr: u32, value: u32) { bus.write32(addr, value).unwrap(); }
 fn board() -> SocBus {
     let mut bus = SocBus::new(4 << 20, [0; 6]);
+    for i2c in &mut bus.periph.i2c { i2c.set_timed(false); }
     bus.board = esp32::board::make_board("ai-thinker-cam").unwrap();
     bus.attach_board_devices();
     // IDF v5.5.4 io_mux_reg.h: GPIO32 offset 0x1c; gpio_reg.h:

@@ -989,7 +989,7 @@ impl Peripherals {
             slc: ClassicSlc::new(),
             sha: ClassicSha::new(),
             timg: [ClassicTimer::new(0), ClassicTimer::new(1)],
-            i2c: [esp_periph::i2c::I2c::new_classic(), esp_periph::i2c::I2c::new_classic()],
+            i2c: [esp_periph::i2c::I2c::new_classic_timed(), esp_periph::i2c::I2c::new_classic_timed()],
             misc: Misc::new(),
             spi_exec: false, mcpwm_on: false, frc_on: false,
             clock: Self::new_clock(),
@@ -1182,6 +1182,11 @@ impl Peripherals {
             timer.tick(ticks);
             irq_changed |= before != timer.irq_sources();
         }
+        for i2c in self.i2c.iter_mut().filter(|i| i.is_active()) {
+            let before = i2c.irq();
+            i2c.tick(ticks);
+            irq_changed |= before != i2c.irq();
+        }
         if self.frc_on && self.frc.tick_apb(ticks) { self.refresh_optional(0x47); irq_changed = true; }
         // Pace queued host bytes and count receive timeouts. Only when some UART has either (off the hot path).
         // `cycles` are in the bus-time domain (`CPU_HZ`): the bus passes `cycles * cpu_scale_half() / 2`, whatever the CPU
@@ -1266,8 +1271,7 @@ impl Peripherals {
     /// 0x8c, WDT_EN bit 31: IDF v5.5.5 soc/esp32/register/soc/rtc_cntl_reg.h:1615-1618, the same in
     /// v4.4.8 soc/esp32/include/soc/rtc_cntl_reg.h:1632-1635). An app disables it at start unless
     /// CONFIG_BOOTLOADER_WDT_DISABLE_IN_USER_CODE (IDF v5.5.5 esp_system/startup_funcs.c:180-189,
-    /// v4.4.8 esp_system/startup.c:456-461), which Arduino-ESP32 2.0.17 and 3.3.4 leave unset. The
-    /// classic I2C finishes a transaction at TRANS_START, so it has nothing pending.
+    /// v4.4.8 esp_system/startup.c:456-461), which Arduino-ESP32 2.0.17 and 3.3.4 leave unset.
     pub(crate) fn untimed_activity(&self) -> bool {
         self.mcpwm_on || (self.wifi.clock_enabled && !self.wifi.link.detached())
             || self.i2s.iter().any(|i2s| i2s.streaming())
@@ -1280,7 +1284,7 @@ impl Peripherals {
                 best = best.min(t.saturating_sub(1).saturating_mul(self.apb_divider()));
             }
         }
-        for device in [&self.ledc as &dyn Device, &self.rmt as &dyn Device] {
+        for device in [&self.ledc as &dyn Device, &self.rmt as &dyn Device, &self.i2c[0] as &dyn Device, &self.i2c[1] as &dyn Device] {
             if let Some(t) = device.next_deadline() {
                 best = best.min(t.saturating_sub(1).saturating_mul(self.apb_divider()));
             }
@@ -1552,6 +1556,7 @@ mod tests {
         p.write32(BASE + 0x5c, command(1, 2));
         p.write32(BASE + 0x60, command(4, 0));
         p.write32(BASE + 0x04, 1 << 5);
+        p.tick(600);
         assert_ne!(p.read32(BASE + 0x20) & INT_END_DETECT, 0);
 
         p.write32(BASE + 0x24, u32::MAX);
@@ -1561,6 +1566,7 @@ mod tests {
         p.write32(BASE + 0x60, command(2, 1));
         p.write32(BASE + 0x64, command(3, 0));
         p.write32(BASE + 0x04, 1 << 5);
+        p.tick(600);
         assert_eq!(p.read32(BASE + 0x1c), 5);
         assert_ne!(p.read32(BASE + 0x20) & INT_TRANS_COMPLETE, 0);
         assert_ne!(p.cpu_lines(0) & (1 << 7), 0);
@@ -1573,12 +1579,14 @@ mod tests {
         p.write32(BASE + 0x5c, command(1, 1));
         p.write32(BASE + 0x60, command(3, 0));
         p.write32(BASE + 0x04, 1 << 5);
+        p.tick(600);
         assert_ne!(p.read32(BASE + 0x20) & INT_NACK, 0);
         assert_ne!(p.read32(BASE + 0x08) & 1, 0);
 
         p.write32(BASE + 0x24, u32::MAX);
         p.gpio.set_input(22, false);
         p.write32(BASE + 0x04, 1 << 5);
+        p.tick(600);
         assert_ne!(p.read32(BASE + 0x20) & INT_TIMEOUT, 0);
         assert_ne!(p.read32(BASE + 0x08) & (1 << 2), 0);
         p.write32(BASE + 0x94, command(4, 0));
@@ -1600,6 +1608,7 @@ mod tests {
         p.write32(BASE + 0x5c, command(1, 1));
         p.write32(BASE + 0x60, command(3, 0));
         p.write32(BASE + 0x04, 1 << 5);
+        p.tick(600);
         assert_ne!(p.source_status(0)[SRC_I2C1 / 32] & (1 << (SRC_I2C1 % 32)), 0);
         assert_ne!(p.cpu_lines(0) & (1 << 9), 0);
     }
