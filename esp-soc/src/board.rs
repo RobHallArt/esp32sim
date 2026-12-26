@@ -138,6 +138,9 @@ pub trait BoardModel {
     fn set_smooth_display(&mut self, _on: bool) -> bool { false }
     /// Select a scripted IMU motion (0 = still) before execution. Returns false if unsupported.
     fn set_imu_motion(&mut self, _mode: u32) -> bool { false }
+    /// Hold the board so that its accelerometer reads this, in milli-g on the sensor's own axes, in
+    /// place of the scripted motion. Returns false if unsupported.
+    fn hold_acceleration(&mut self, _milli_g: [i32; 3]) -> bool { false }
     /// The scripted IMU motion selected by `set_imu_motion` (0 when unsupported).
     fn imu_motion(&self) -> u32 { 0 }
     /// Set the board's real-time clock to a UTC Unix time before execution, as a board whose clock
@@ -267,6 +270,8 @@ pub enum DeviceSpec {
     Ili9225 { sclk: u8, mosi: u8, cs: u8, rs: u8 },
     /// A 360×360 GC9B72 round panel on SPI.
     Gc9b72 { sclk: u8, mosi: u8, cs: u8, dc: u8 },
+    /// A 240×240 GC9A01 round panel on SPI.
+    Gc9a01 { sclk: u8, mosi: u8, cs: u8, dc: u8 },
     /// A 128×64 monochrome NT7534 LCD on SPI; RS high selects command or data.
     Nt7534 { sclk: u8, mosi: u8, cs: u8, rs: u8 },
     /// A 128×64 ST7920 module in serial mode: SCLK, SID (MOSI) and an active-high CS, no D/C.
@@ -297,7 +302,7 @@ impl DeviceSpec {
             u8::try_from(v).map_err(|_| format!("--device: {what} {v} outside 0..255"))
         };
         match kind.as_str() {
-            "tmp102" | "max30205" | "adxl345" | "ina226" | "amg8833" | "ms5611" | "ms5837" | "max30100" | "bmp180" | "bmp280" | "bmp388" | "bmp390" | "bmi160" | "bma400" | "bmi270" | "bmm150" | "qmc5883l" | "qmc5883p" | "lis2mdl" | "lsm303dlhc-accel" | "lsm303dlhc-mag" | "ft5x06" | "aht10" | "aht20" | "aht21" | "lsm6ds3" | "mpu6500" | "mpu6886" | "mpu9250" | "lis3dh" | "lis2dw12" | "sh1106" | "tcs34725" | "htu21d" | "sht21" | "si7021" | "max30102" | "vl6180x" | "cardkb2" | "pn532" | "serlcd" | "pcf8523" | "pcf8574" | "pcf8574a" | "mcp23008" | "mcp23017" | "drv2605l" | "rda5807m" => {
+            "tmp102" | "max30205" | "adxl345" | "ina226" | "amg8833" | "ms5611" | "ms5837" | "max30100" | "bmp180" | "bmp280" | "bmp388" | "bmp390" | "bmi160" | "bma400" | "bmi270" | "bmm150" | "qmc5883l" | "qmc5883p" | "lis2mdl" | "lsm303dlhc-accel" | "lsm303dlhc-mag" | "ft5x06" | "aht10" | "aht20" | "aht21" | "lsm6ds3" | "lsm6ds3tr-c" | "mpu6500" | "mpu6886" | "mpu9250" | "lis3dh" | "lis2dw12" | "sh1106" | "tcs34725" | "htu21d" | "sht21" | "si7021" | "max30102" | "vl6180x" | "cardkb2" | "pn532" | "serlcd" | "pcf8523" | "pcf8574" | "pcf8574a" | "mcp23008" | "mcp23017" | "drv2605l" | "rda5807m" => {
                 if fields.len() != 2 {
                     return Err(format!("--device: I2C needs BUS:ADDR:{kind}, got {s:?}"));
                 }
@@ -350,10 +355,14 @@ impl DeviceSpec {
                     _ => DeviceSpec::St7735 { sclk, mosi, cs, dc: fourth },
                 })
             }
-            "ili9225" | "gc9b72" => {
+            "ili9225" | "gc9b72" | "gc9a01" => {
                 let n = numbers(4)?;
                 let (sclk, mosi, cs, fourth) = (byte(n[0], "sclk")?, byte(n[1], "mosi")?, byte(n[2], "cs")?, byte(n[3], "dc/rs")?);
-                Ok(if kind == "ili9225" { DeviceSpec::Ili9225 { sclk, mosi, cs, rs: fourth } } else { DeviceSpec::Gc9b72 { sclk, mosi, cs, dc: fourth } })
+                Ok(match kind.as_str() {
+                    "ili9225" => DeviceSpec::Ili9225 { sclk, mosi, cs, rs: fourth },
+                    "gc9a01" => DeviceSpec::Gc9a01 { sclk, mosi, cs, dc: fourth },
+                    _ => DeviceSpec::Gc9b72 { sclk, mosi, cs, dc: fourth },
+                })
             }
             "ssd1351" | "ssd1351-128x96" => {
                 let n = numbers(4)?;
@@ -374,7 +383,7 @@ impl DeviceSpec {
                 if sclk == cs || sclk == so || cs == so { return Err(format!("--device: {kind} needs three different pins, got {s:?}")); }
                 Ok(DeviceSpec::ShiftOut { sclk, cs, so, model: kind })
             }
-            _ => Err(format!("--device: unknown model {kind:?} (tmp102, max30205, adxl345, ina226, amg8833, ms5611, ms5837, max30100, bmp180, bmp280, bmp388, bmp390, bma400, bmi160, bmi270, bmm150, qmc5883l, qmc5883p, lis2mdl, lsm303dlhc-accel, lsm303dlhc-mag, ft5x06, aht10, aht20, aht21, lsm6ds3, mpu6500, mpu6886, mpu9250, lis3dh, lis2dw12, sh1106, tcs34725, htu21d, sht21, si7021, max30102, vl6180x, cardkb2, pn532, serlcd, pcf8523, pcf8574, pcf8574a, mcp23008, mcp23017, drv2605l, rda5807m, ws2812, st7735, ili9341, ili9486, ili9488, ili9225, gc9b72, nt7534, ssd1351, ssd1351-128x96, st7920, co5300, max6675)")),
+            _ => Err(format!("--device: unknown model {kind:?} (tmp102, max30205, adxl345, ina226, amg8833, ms5611, ms5837, max30100, bmp180, bmp280, bmp388, bmp390, bma400, bmi160, bmi270, bmm150, qmc5883l, qmc5883p, lis2mdl, lsm303dlhc-accel, lsm303dlhc-mag, ft5x06, aht10, aht20, aht21, lsm6ds3, lsm6ds3tr-c, mpu6500, mpu6886, mpu9250, lis3dh, lis2dw12, sh1106, tcs34725, htu21d, sht21, si7021, max30102, vl6180x, cardkb2, pn532, serlcd, pcf8523, pcf8574, pcf8574a, mcp23008, mcp23017, drv2605l, rda5807m, ws2812, st7735, ili9341, ili9486, ili9488, ili9225, gc9b72, gc9a01, nt7534, ssd1351, ssd1351-128x96, st7920, co5300, max6675)")),
         }
     }
 
@@ -404,8 +413,8 @@ pub fn validate_specs(specs: &[DeviceSpec]) -> Result<(), String> {
     let mut selects: Vec<u8> = Vec::new();
     for spec in specs {
         let panel = match spec {
-            DeviceSpec::St7735 { .. } | DeviceSpec::Ili9341 { .. } | DeviceSpec::Ili9486 { .. } | DeviceSpec::Ili9488 { .. } | DeviceSpec::Ili9225 { .. } | DeviceSpec::Gc9b72 { .. }
-            | DeviceSpec::Dcs8080 { .. } => Some("a TFT panel (st7735/ili9341/ili9486/ili9488/ili9225/gc9b72)"),
+            DeviceSpec::St7735 { .. } | DeviceSpec::Ili9341 { .. } | DeviceSpec::Ili9486 { .. } | DeviceSpec::Ili9488 { .. } | DeviceSpec::Ili9225 { .. } | DeviceSpec::Gc9b72 { .. } | DeviceSpec::Gc9a01 { .. }
+            | DeviceSpec::Dcs8080 { .. } => Some("a TFT panel (st7735/ili9341/ili9486/ili9488/ili9225/gc9b72/gc9a01)"),
             DeviceSpec::Nt7534 { .. } => Some("an nt7534 panel"),
             DeviceSpec::St7920 { .. } => Some("an st7920 panel"),
             DeviceSpec::Ssd1351 { .. } => Some("an ssd1351 panel"),
@@ -538,7 +547,7 @@ impl ConfigurableBoard {
     /// guest clock running on a board with no panels, since that is what `--imu-motion` rides on.
     pub fn has_motion_sensor(&self) -> bool {
         self.specs.iter().any(|s| matches!(s, DeviceSpec::I2c { model, .. }
-            if model == "adxl345" || model == "bmi160" || model == "bma400" || model == "ina226" || model == "amg8833" || model == "max30102" || model == "bmi270" || model == "bmm150" || model == "lsm303dlhc-accel" || model == "lsm303dlhc-mag" || model == "lis2mdl" || model == "qmc5883l" || model == "qmc5883p" || model == "lsm6ds3" || model == "mpu6500" || model == "mpu6886" || model == "mpu9250" || model == "lis3dh" || model == "lis2dw12" || model == "aht10" || model == "aht20" || model == "aht21" || model == "max30100"))
+            if model == "adxl345" || model == "bmi160" || model == "bma400" || model == "ina226" || model == "amg8833" || model == "max30102" || model == "bmi270" || model == "bmm150" || model == "lsm303dlhc-accel" || model == "lsm303dlhc-mag" || model == "lis2mdl" || model == "qmc5883l" || model == "qmc5883p" || model == "lsm6ds3" || model == "lsm6ds3tr-c" || model == "mpu6500" || model == "mpu6886" || model == "mpu9250" || model == "lis3dh" || model == "lis2dw12" || model == "aht10" || model == "aht20" || model == "aht21" || model == "max30100"))
     }
 
     /// Keep the bit-banged panels' decoded transactions for `--buslog`. Off by default: a guest
@@ -602,6 +611,15 @@ impl ConfigurableBoard {
                     // GC9B71 DataSheet V1.1 (the GC9B72 has no public one): 360RGB×360 of frame memory.
                     board.tft = Some(crate::devices::DcsPanel::new(360, 360));
                     board.tft_label = "GC9B72 360×360 (SPI)";
+                    board.bitbang = Some(crate::devices::SpiBitBang::new(sclk, mosi, cs));
+                    board.dc_pin = Some(dc);
+                }
+                DeviceSpec::Gc9a01 { sclk, mosi, cs, dc } => {
+                    // GC9A01A datasheet V1.0: 240RGB×240 of frame memory, the MIPI DCS pixel path. The common
+                    // 1.28" module is upright in Adafruit_GC9A01A's rotation 0, MADCTL 0x48 (MX | BGR).
+                    board.tft = Some(crate::devices::DcsPanel::new(240, 240));
+                    board.tft_label = "GC9A01 240×240 (SPI)";
+                    board.tft_columns_reversed = true;
                     board.bitbang = Some(crate::devices::SpiBitBang::new(sclk, mosi, cs));
                     board.dc_pin = Some(dc);
                 }
@@ -749,6 +767,7 @@ impl BoardModel for ConfigurableBoard {
         self.motion.mode.store(mode, std::sync::atomic::Ordering::Relaxed);
         true
     }
+    fn hold_acceleration(&mut self, milli_g: [i32; 3]) -> bool { self.motion.hold(milli_g); true }
     fn imu_motion(&self) -> u32 { self.motion.mode.load(std::sync::atomic::Ordering::Relaxed) }
     /// The bit-banged panels read pin levels, and the scripted motion rides on the same flag: the
     /// S3 bus calls `advance_to` only when `board_edges` is set, and that is cached from here at
@@ -917,6 +936,7 @@ impl BoardModel for ConfigurableBoard {
                     "sht21" => Box::new(devices::Sht2x::new(devices::Sht2xVariant::Sht21)),
                     "si7021" => Box::new(devices::Sht2x::new(devices::Sht2xVariant::Si7021)),
                     "lsm6ds3" => Box::new(devices::Lsm6ds3::with_motion(self.motion.clone(), self.clock_hz)),
+                    "lsm6ds3tr-c" => Box::new(devices::Lsm6ds3::tr_c(self.motion.clone(), self.clock_hz)),
                     "mpu6500" => Box::new(devices::mpu6500::Mpu6500::new(devices::mpu6500::MpuVariant::Mpu6500, self.motion.clone(), self.clock_hz)),
                     "mpu6886" => Box::new(devices::mpu6500::Mpu6500::new(devices::mpu6500::MpuVariant::Mpu6886, self.motion.clone(), self.clock_hz)),
                     "mpu9250" => {
@@ -1475,6 +1495,21 @@ mod configurable_tests {
     fn ili9225_reg(board: &mut ConfigurableBoard, hardware: bool, reg: u16, data: &[u16]) {
         wire_write(board, hardware, false, &reg.to_be_bytes());
         for w in data { wire_write(board, hardware, true, &w.to_be_bytes()); }
+    }
+
+    /// EaselBoard's screen over hardware SPI: MADCTL 0x48 puts column 0 at the left of the glass.
+    #[test]
+    fn a_gc9a01_is_upright_over_hardware_spi() {
+        let mut b = ConfigurableBoard::new(vec![DeviceSpec::parse("18:23:15:16:gc9a01").unwrap()], 240_000_000);
+        let pins = SpiPins { sclk: 1 << 18, mosi: 1 << 23, miso: None, cs: 1 << 15 };
+        let mut cmd = |c: u8, data: &[u8]| {
+            b.gpio_changes(&[(16, false)]); b.spi_transfer_pins(3, pins, &[c], 0);
+            b.gpio_changes(&[(16, true)]); b.spi_transfer_pins(3, pins, data, 0);
+        };
+        cmd(0x36, &[0x48]); cmd(0x3a, &[0x05]); cmd(0x11, &[]); cmd(0x29, &[]);
+        cmd(0x2a, &[0, 0, 0, 239]); cmd(0x2b, &[0, 0, 0, 239]); cmd(0x2c, &[0xf8, 0x00, 0x07, 0xe0]);
+        let (w, h, px, _) = b.display().unwrap();
+        assert_eq!((w, h, px[0], px[1], px[2]), (240, 240, 0xf800, 0x07e0, 0));
     }
 
     #[test]

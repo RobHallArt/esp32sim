@@ -385,6 +385,9 @@ impl<S: Soc> Machine<S> {
                              let down = field("down").unwrap_or_default() == "1";
                              let id: u8 = match message.get("id") { Some(v) => match v.scalar_text().and_then(|s| s.parse().ok()) { Some(id) => id, None => continue }, None => 0 };
                              self.bus.touch_contact_input(id, x, y, down); }
+                // the board held still at an attitude: what its accelerometer reads, in milli-g on its own axes
+                "accel" => { let axis = |name| field(name).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+                             let at = [axis("x"), axis("y"), axis("z")]; self.bus.board().hold_acceleration(at); }
                 // the words of the script's `power`: "battery 3700 40", "usb 1", "key 1"
                 "power" => { if let Ok(input) = field("input").unwrap_or_default().parse() { self.bus.power_input(input); } }
                 "gpio_trace" => self.web_gpio_trace(&w, &field("cmd").unwrap_or_default(), field("cap"), field("pins")),

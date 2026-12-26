@@ -145,10 +145,23 @@ impl Emu {
     }
 }
 
+/// `esp32,SPEC,SPEC…`: a bare classic ESP32 with these parts wired on it, each a `--device` SPEC.
+fn esp32_with_parts(specs: &str) -> Result<esp_soc::Board, String> {
+    use esp_soc::board::{validate_specs, ConfigurableBoard, DeviceSpec};
+    let specs = specs.split(',').map(DeviceSpec::parse).collect::<Result<Vec<_>, _>>()?;
+    validate_specs(&specs)?;
+    Ok(Box::new(ConfigurableBoard::new(specs, esp32::periph::CPU_HZ)))
+}
+
 /// `esp32sim_new`'s machine for `board`; `custom` replaces the board it selects (classic, S3, C6).
 fn new_emu(board: &str, mut custom: Option<esp_soc::Board>, flash_mb: u32, psram_mb: u32) -> Option<Emu> {
     std::panic::set_hook(Box::new(|info| log(&format!("[emu] panic: {}", info))));
-    let board = board.to_string();
+    let mut board = board.to_string();
+    if let Some(specs) = board.strip_prefix("esp32,") {
+        match esp32_with_parts(specs) { Ok(b) => custom = Some(b), Err(reason) => { log(&format!("[emu] {reason}")); return None } }
+        board.truncate("esp32".len());
+    }
+    let board = board;
     let Some(flash_bytes) = mib_bytes(flash_mb.max(1)) else { log("[emu] flash size exceeds the supported memory range"); return None };
     let Some(psram_bytes) = mib_bytes(psram_mb) else { log("[emu] PSRAM size exceeds the supported memory range"); return None };
     let c6_board = if matches!(board.as_str(), "esp32c6" | "c6") {

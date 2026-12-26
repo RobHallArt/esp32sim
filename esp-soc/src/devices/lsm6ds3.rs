@@ -13,9 +13,13 @@ use super::imu_motion::{motion_script_screen, ImuMotion};
 /// SA0 strapped low, the common breakout default. SA0 high is 0x6B.
 pub const LSM6DS3_ADDRESS: u8 = 0x6A;
 pub const LSM6DS3_WHO_AM_I_VALUE: u8 = 0x69;
+/// The LSM6DS3TR-C's (ST lsm6ds3tr-c_reg.h, LSM6DS3TR_C_ID); its registers used here are the LSM6DS3's.
+pub const LSM6DS3TR_C_WHO_AM_I_VALUE: u8 = 0x6A;
 
 const REG_OUT_TEMP_L: u8 = 0x20;
 const REG_WHO_AM_I: u8 = 0x0F;
+const REG_CTRL1_XL: u8 = 0x10;
+const REG_CTRL2_G: u8 = 0x11;
 const REG_CTRL3_C: u8 = 0x12;
 const REG_STATUS: u8 = 0x1E;
 const REG_OUTX_L_G: u8 = 0x22;
@@ -33,11 +37,13 @@ const LSB_PER_DPS: f64 = 114.3;
 
 pub struct Lsm6ds3 {
     regs: [u8; 128],
+    who_am_i: u8,
     ptr: u8,
     first: bool,
-    /// Accelerometer and gyro counts published at 0x28 and 0x22, LSB at ±2 g / ±250 dps.
-    accel: [i16; 3],
-    gyro: [i16; 3],
+    /// Accelerometer and gyro samples in LSB at ±2 g / ±250 dps; `publish` scales them to the range
+    /// the firmware selected.
+    accel: [i32; 3],
+    gyro: [i32; 3],
     pub reads: u64,
     /// Shared motion selector: mode 0 holds the posture, mode 1 replays the handling script.
     motion: Arc<ImuMotion>,
@@ -55,26 +61,32 @@ impl Lsm6ds3 {
 
     /// Share the board's motion selector so `--imu-motion 1` replays the same 30 s handling script
     /// an on-board IMU uses; mode 0 keeps the resting posture.
-    pub fn with_motion(motion: Arc<ImuMotion>, clock_hz: u64) -> Self {
+    pub fn with_motion(motion: Arc<ImuMotion>, clock_hz: u64) -> Self { Self::with_id(LSM6DS3_WHO_AM_I_VALUE, motion, clock_hz) }
+
+    /// The LSM6DS3TR-C, which differs here only in its WHO_AM_I.
+    pub fn tr_c(motion: Arc<ImuMotion>, clock_hz: u64) -> Self { Self::with_id(LSM6DS3TR_C_WHO_AM_I_VALUE, motion, clock_hz) }
+
+    fn with_id(who_am_i: u8, motion: Arc<ImuMotion>, clock_hz: u64) -> Self {
         let mut d = Self {
             regs: [0; 128],
+            who_am_i,
             ptr: 0,
             first: false,
-            accel: [0, 0, ONE_G],
+            accel: [0, 0, ONE_G.into()],
             gyro: [0, 0, 0],
             reads: 0,
             motion,
             clock_hz,
         };
-        d.regs[REG_WHO_AM_I as usize] = LSM6DS3_WHO_AM_I_VALUE;
+        d.regs[REG_WHO_AM_I as usize] = who_am_i;
         d.publish();
         d
     }
 
     /// A board can hand the model another posture or motion; counts stay LSB at ±2 g / ±250 dps.
     pub fn set_samples(&mut self, accel: [i16; 3], gyro: [i16; 3]) {
-        self.accel = accel;
-        self.gyro = gyro;
+        self.accel = accel.map(i32::from);
+        self.gyro = gyro.map(i32::from);
         self.publish();
     }
 
@@ -82,16 +94,23 @@ impl Lsm6ds3 {
     fn seconds(&self) -> f64 { self.motion.cycle.load(Ordering::Relaxed) as f64 / self.clock_hz as f64 }
 
     /// The accelerometer and gyro samples a driver would decode.
-    pub fn samples(&self) -> ([i16; 3], [i16; 3]) { (self.accel, self.gyro) }
+    pub fn samples(&self) -> ([i16; 3], [i16; 3]) { (self.accel.map(|v| Self::counts(v, 1)), self.gyro.map(|v| Self::counts(v, 1))) }
+
+    /// `v` at a range `times` the one it is in; the output registers saturate.
+    fn counts(v: i32, times: i32) -> i16 { (v / times).clamp(i16::MIN.into(), i16::MAX.into()) as i16 }
 
     fn publish(&mut self) {
-        for (i, v) in self.gyro.iter().enumerate() {
-            let [lo, hi] = v.to_le_bytes();
+        // CTRL1_XL FS_XL, bits 3:2: ±2, 16, 4, 8 g. CTRL2_G FS_G, bits 3:2: ±250, 500, 1000, 2000 dps
+        // (ST lsm6ds3tr-c_reg.h, lsm6ds3tr_c_fs_xl_t and _fs_g_t; FS_125 is not modelled).
+        let xl = [1, 8, 2, 4][usize::from(self.regs[REG_CTRL1_XL as usize] >> 2 & 3)];
+        let g = 1 << (self.regs[REG_CTRL2_G as usize] >> 2 & 3);
+        for (i, &v) in self.gyro.iter().enumerate() {
+            let [lo, hi] = Self::counts(v, g).to_le_bytes();
             self.regs[REG_OUTX_L_G as usize + i * 2] = lo;
             self.regs[REG_OUTX_L_G as usize + i * 2 + 1] = hi;
         }
-        for (i, v) in self.accel.iter().enumerate() {
-            let [lo, hi] = v.to_le_bytes();
+        for (i, &v) in self.accel.iter().enumerate() {
+            let [lo, hi] = Self::counts(v, xl).to_le_bytes();
             self.regs[REG_OUTX_L_XL as usize + i * 2] = lo;
             self.regs[REG_OUTX_L_XL as usize + i * 2 + 1] = hi;
         }
@@ -111,17 +130,21 @@ impl I2cDevice for Lsm6ds3 {
         if read {
             // Sampled in guest time, like an on-board IMU: two drivers polling at different rates
             // describe the same motion, and a run with no elapsed cycles stays put.
-            if self.motion.mode.load(Ordering::Relaxed) != 0 {
+            if let Some(milli_g) = self.motion.held() {
+                self.accel = milli_g.map(|v| v * i32::from(ONE_G) / 1000);
+                self.gyro = [0; 3];
+                self.publish();
+            } else if self.motion.mode.load(Ordering::Relaxed) != 0 {
                 let (a, g) = motion_script_screen(self.seconds());
                 self.accel = [
-                    (a[0] * ONE_G as f64) as i16,
-                    (a[1] * ONE_G as f64) as i16,
-                    (a[2] * ONE_G as f64) as i16,
+                    (a[0] * ONE_G as f64) as i32,
+                    (a[1] * ONE_G as f64) as i32,
+                    (a[2] * ONE_G as f64) as i32,
                 ];
                 self.gyro = [
-                    (g[0] * LSB_PER_DPS) as i16,
-                    (g[1] * LSB_PER_DPS) as i16,
-                    (g[2] * LSB_PER_DPS) as i16,
+                    (g[0] * LSB_PER_DPS) as i32,
+                    (g[1] * LSB_PER_DPS) as i32,
+                    (g[2] * LSB_PER_DPS) as i32,
                 ];
                 self.publish();
             }
@@ -141,10 +164,11 @@ impl I2cDevice for Lsm6ds3 {
         if r == REG_CTRL3_C && b & CTRL3_SW_RESET != 0 {
             // Software reset: control registers return to power-on, the sample registers stay live.
             self.regs = [0; 128];
-            self.regs[REG_WHO_AM_I as usize] = LSM6DS3_WHO_AM_I_VALUE;
+            self.regs[REG_WHO_AM_I as usize] = self.who_am_i;
             self.publish();
         } else {
             self.regs[r as usize & 0x7f] = b;
+            if r == REG_CTRL1_XL || r == REG_CTRL2_G { self.publish(); }
         }
         self.ptr = r.wrapping_add(1);
         true
@@ -213,6 +237,21 @@ mod tests {
         d.start(false); d.write(REG_CTRL3_C); d.write(CTRL3_SW_RESET);
         assert_eq!(read_at(&mut d, 0x10, 1), [0x00], "the reset must clear CTRL1_XL");
         assert_eq!(read_at(&mut d, REG_WHO_AM_I, 1), [LSM6DS3_WHO_AM_I_VALUE], "the ID survives");
+    }
+
+    /// EaselBoard's setup of the course board: CTRL1_XL 0x48 is ±4 g, so 1 g is 8192 counts.
+    #[test]
+    fn a_held_tr_c_reads_in_the_selected_range() {
+        let motion = Arc::new(ImuMotion::default());
+        let mut d = Lsm6ds3::tr_c(motion.clone(), 240_000_000);
+        assert_eq!(read_at(&mut d, REG_WHO_AM_I, 1), [0x6a]);
+        d.start(false); d.write(REG_CTRL3_C); d.write(CTRL3_SW_RESET);
+        assert_eq!(read_at(&mut d, REG_WHO_AM_I, 1), [0x6a], "the ID survives");
+        d.start(false); d.write(REG_CTRL1_XL); d.write(0x48);
+        motion.hold([500, -1000, 0]);
+        let b = read_at(&mut d, REG_OUTX_L_XL, 6);
+        let axis = |i: usize| i16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
+        assert_eq!((axis(0), axis(1), axis(2)), (4096, -8192, 0));
     }
 
     #[test]

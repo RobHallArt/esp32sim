@@ -2,12 +2,24 @@
 //! the BMI270): the board page's motion selector stores a mode, the board stores the guest
 //! clock, and the sensor samples the script as a function of guest time, so a benchmark that
 //! tilts and shakes the board stays exact on every platform.
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 /// Board clock and motion selection shared between a board and its IMU. `cycle` is in whatever
 /// unit the board's clock counts; the sensor model is told the rate.
 #[derive(Default, Debug)]
-pub struct ImuMotion { pub cycle: AtomicU64, pub mode: AtomicU32 }
+pub struct ImuMotion { pub cycle: AtomicU64, pub mode: AtomicU32, is_held: AtomicBool, held: [AtomicI32; 3] }
+
+impl ImuMotion {
+    /// Hold the accelerometer at `milli_g`, on the sensor's axes, whatever the mode.
+    pub fn hold(&self, milli_g: [i32; 3]) {
+        for (at, v) in self.held.iter().zip(milli_g) { at.store(v.clamp(-16_000, 16_000), Ordering::Relaxed); }
+        self.is_held.store(true, Ordering::Relaxed);
+    }
+    /// What `hold` was last given, if it was.
+    pub fn held(&self) -> Option<[i32; 3]> {
+        self.is_held.load(Ordering::Relaxed).then(|| std::array::from_fn(|i| self.held[i].load(Ordering::Relaxed)))
+    }
+}
 
 /// Sine from + - * / and floor only, so every platform and build produces the same bits.
 pub fn sin(x: f64) -> f64 {
