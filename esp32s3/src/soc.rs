@@ -342,6 +342,7 @@ impl esp_soc::SocBus for SocBus {
         ))
     }
     fn pwm_output(&self, pin: u8) -> Option<(f64, u32)> { self.periph.ledc.output(&self.periph.gpio, pin).or_else(|| self.periph.mcpwm.iter().find_map(|pwm| pwm.output(&self.periph.gpio, pin))) }
+    fn uart_route(&self, port: usize) -> Option<esp_soc::uart::UartRoute> { (port < 3).then(|| self.periph.uart_route(port)) }
 
     fn board(&mut self) -> &mut dyn BoardModel { &mut *self.board }
     fn board_ref(&self) -> &dyn BoardModel { &*self.board }

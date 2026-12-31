@@ -335,6 +335,8 @@ pub trait SocBus: Bus {
     /// `None` means no supported running PWM snapshot: unrouted, disabled, paused or unsupported.
     /// It does not mean a low pin; a paused timer can hold a level. Running 0/100% duty is `Some`.
     fn pwm_output(&self, _pin: u8) -> Option<(f64, u32)> { None }
+    /// The pins and baud of UART `port` as they are set up now, where the chip decodes them.
+    fn uart_route(&self, _port: usize) -> Option<crate::uart::UartRoute> { None }
     /// Start/stop recording GPIO edges (outputs as they reach the board, inputs as they are set).
     fn observe_gpio(&mut self, on: bool);
     /// (cycle, pin, level) edges recorded since the last call.

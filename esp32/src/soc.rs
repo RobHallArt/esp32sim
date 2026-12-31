@@ -302,6 +302,7 @@ impl esp_soc::SocBus for SocBus {
     fn pwm_output(&self, pin: u8) -> Option<(f64, u32)> {
         self.periph.pwm_output(pin as u32)
     }
+    fn uart_route(&self, port: usize) -> Option<esp_soc::uart::UartRoute> { (port < 3).then(|| self.periph.uart_route(port)) }
     fn observe_gpio(&mut self, on: bool) {
         self.gpio_events = on.then(Vec::new);
     }

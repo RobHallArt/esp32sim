@@ -10,10 +10,12 @@ use super::Emu;
 use esp_periph::i2c::I2cDevice;
 use esp_periph::i2s::{PcmPins, PcmSource};
 use esp_soc::board::{BoardEdge, BoardModel, I2sPins, SpiPins, VirtualCycle};
+use esp_soc::uart::{UartInput, UartRoute};
 use std::cell::UnsafeCell;
 use std::rc::Rc;
 
 pub const MAILBOX_EDGES: usize = 1024;
+pub const MAILBOX_BYTES: usize = 256;
 const LOW: u32 = 0;
 const HIGH: u32 = 1;
 
@@ -25,6 +27,10 @@ pub struct Mailbox {
     count: u32,
     _pad: u32,
     edges: [u32; MAILBOX_EDGES],
+    /// Bytes that have come in on a pin a UART listens on: `pin | byte << 8`, then the baud they came at.
+    byte_count: u32,
+    _pad2: u32,
+    bytes: [[u32; 2]; MAILBOX_BYTES],
 }
 
 #[link(wasm_import_module = "env")]
@@ -42,6 +48,10 @@ extern "C" {
     fn host_board_i2c_write(bus: u32, byte: u32) -> u32;
     fn host_board_i2c_read(bus: u32) -> u32;
     fn host_board_i2c_stop(bus: u32);
+    /// A byte that a UART starts to send, with the pins it sends on, the one it listens on (or -1), and its baud (0
+    /// when none is set). The transmit side has no FIFO here, so bytes can come faster than the line would take them.
+    /// `esp32sim_board_uarts` calls it with a `byte` of -1, for the routes alone.
+    fn host_board_uart(cycle: f64, port: u32, tx_lo: u32, tx_hi: u32, rx: i32, baud: u32, byte: i32);
     /// The mailbox's deadline has come.
     fn host_board_due(cycle: f64);
     /// The chip has restarted, and drives nothing.
@@ -53,12 +63,31 @@ struct Mail(Rc<UnsafeCell<Mailbox>>);
 
 impl Mail {
     fn new() -> Self {
-        Self(Rc::new(UnsafeCell::new(Mailbox { deadline: f64::INFINITY, count: 0, _pad: 0, edges: [0; MAILBOX_EDGES] })))
+        Self(Rc::new(UnsafeCell::new(Mailbox {
+            deadline: f64::INFINITY, count: 0, _pad: 0, edges: [0; MAILBOX_EDGES], byte_count: 0, _pad2: 0, bytes: [[0; 2]; MAILBOX_BYTES],
+        })))
     }
-    // SAFETY (all three): the page writes the mailbox only while no Rust code runs, or from inside an
+    // SAFETY (all): the page writes the mailbox only while no Rust code runs, or from inside an
     // import, which these never span; volatile, as the compiler can't see those writes.
     fn deadline(&self) -> f64 { unsafe { std::ptr::addr_of!((*self.0.get()).deadline).read_volatile() } }
     fn clear_deadline(&self) { unsafe { std::ptr::addr_of_mut!((*self.0.get()).deadline).write_volatile(f64::INFINITY) } }
+    /// Whether something in it is still to be taken.
+    fn waiting(&self) -> bool {
+        unsafe {
+            let m = self.0.get();
+            std::ptr::addr_of!((*m).count).read_volatile() != 0 || std::ptr::addr_of!((*m).byte_count).read_volatile() != 0
+        }
+    }
+    fn take_bytes(&self) -> Vec<UartInput> {
+        unsafe {
+            let count = std::ptr::addr_of_mut!((*self.0.get()).byte_count);
+            let n = (count.read_volatile() as usize).min(MAILBOX_BYTES);
+            if n == 0 { return Vec::new(); }
+            count.write_volatile(0);
+            let bytes = std::ptr::addr_of!((*self.0.get()).bytes) as *const [u32; 2];
+            (0..n).map(|i| bytes.add(i).read_volatile()).map(|[b, baud]| UartInput::new(b as u8, baud, vec![(b >> 8) as u8])).collect()
+        }
+    }
     fn take(&self) -> Vec<(u8, u32)> {
         unsafe {
             let count = std::ptr::addr_of_mut!((*self.0.get()).count);
@@ -127,6 +156,12 @@ impl BoardModel for HostBoard {
         }
         rx
     }
+    fn uses_uart_pins(&self) -> bool { true }
+    fn uart_tx(&mut self, cycle: VirtualCycle, route: UartRoute, byte: u8) {
+        self.cycle = self.cycle.max(cycle);
+        tell_uart(cycle, route, i32::from(byte));
+    }
+    fn uart_rx(&mut self, _cycle: VirtualCycle) -> Vec<UartInput> { self.mail.take_bytes() }
     fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn I2cDevice>)> {
         (0..2).map(|bus| (bus, 0, Box::new(HostI2c { bus: u32::from(bus), pins: None }) as Box<dyn I2cDevice>)).collect()
     }
@@ -134,6 +169,8 @@ impl BoardModel for HostBoard {
         self.held.iter().enumerate().filter_map(|(pin, level)| level.map(|level| (pin as u8, level))).collect()
     }
     fn next_deadline(&self) -> Option<VirtualCycle> {
+        // What a UART's byte did to the pins (`uart_tx`) waits in the mailbox: no event of the page's own is due for it.
+        if self.mail.waiting() { return Some(self.cycle + 1); }
         let at = self.mail.deadline();
         at.is_finite().then(|| (at.max(0.0) as u64).max(self.cycle + 1))
     }
@@ -168,6 +205,11 @@ impl BoardModel for HostBoard {
         // SAFETY: a call out with a plain number.
         unsafe { host_board_reset(cycle as f64); }
     }
+}
+
+fn tell_uart(cycle: VirtualCycle, route: UartRoute, byte: i32) {
+    // SAFETY: a call out with plain numbers.
+    unsafe { host_board_uart(cycle as f64, route.port as u32, route.tx_pins as u32, (route.tx_pins >> 32) as u32, route.rx_pin.map_or(-1, i32::from), route.baud.unwrap_or(0), byte); }
 }
 
 /// Every address on a bus: the page decides which of its parts answers.
@@ -214,6 +256,17 @@ pub unsafe extern "C" fn esp32sim_board_poke(e: *mut Emu) {
     for edge in edges { bus.gpio_set_input(edge.pin, edge.level); }
     for pin in released { bus.gpio_release_input(pin); }
     *bus.irq_dirty() = true;
+}
+
+/// Call `host_board_uart` for each of the chip's UARTs, with a byte of -1. For between runs.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_board_uarts(e: *mut Emu) {
+    // SAFETY: the caller provides exclusive access to a live emulator.
+    let bus = unsafe { &mut *e }.m.bus();
+    for route in (0..).map_while(|port| bus.uart_route(port)) { tell_uart(bus.cycles(), route, -1); }
 }
 
 /// Hold an analog pin at this many volts.
